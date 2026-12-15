@@ -1,0 +1,11 @@
+# Install the CUDA build of torch / torchvision for your GPU first (https://pytorch.org)
+torch>=2.1
+torchvision>=0.16
+transformers>=4.40      # DINOv2 (facebook/dinov2-base)
+timm>=1.0.20            # DINOv3 through timm, no Hugging Face token (--backbone dinov3_timm)
+tensorboardX            # imported by PATNet's common/logger.py
+numpy
+scipy                   # hole filling (bayu_fill / glob_fill)
+pandas
+pillow
+matplotlib
