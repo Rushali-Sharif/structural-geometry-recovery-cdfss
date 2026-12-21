@@ -57,6 +57,7 @@ RESUMABLE: each (backbone, layers, domain, shot, seed) writes results/<...>.json
 --summarize prints the tables (mean +- std over seeds) and a LaTeX row from whatever has finished.
 """
 import argparse
+import sys
 import glob
 import json
 import math
@@ -455,11 +456,18 @@ class FrozenViT(torch.nn.Module):
         for r, b in self.blocks.items():
             t = hs[off + b][:, -h * w:, :]                          # drop CLS (+ registers): patches are last
             out[r] = t.transpose(1, 2).reshape(x.shape[0], -1, h, w)
+        for b in (MATCH_TAPS or ()):
+            out[f'x{b}'] = hs[off + b][:, -h * w:, :].transpose(1, 2).reshape(x.shape[0], -1, h, w)
         if getattr(self, 'all_layers', False):
             L = self.net.config.num_hidden_layers
             out['all'] = [hs[off + b][:, -h * w:, :].transpose(1, 2).reshape(x.shape[0], -1, h, w)
                           for b in range(1, L + 1)]
         return out
+
+
+MATCH_TAPS = None  # round 20 (--match_taps): blocks for support -> query MATCHING; the query graph keeps the default taps
+TAPS = None        # set by the driver (--taps): three block numbers for the timm backbone, default L/2, 3L/4, L
+TAP_NORM = False   # set by the driver (--tap_norm): apply the backbone's final LayerNorm to every tapped block
 
 
 class FrozenTimmViT(torch.nn.Module):
@@ -480,11 +488,14 @@ class FrozenTimmViT(torch.nn.Module):
         self.patch = int(pe[0] if isinstance(pe, (tuple, list)) else pe)
         L = len(self.net.blocks)
         self.blocks = {'early': L // 2, 'mid': (3 * L) // 4, 'late': L}
+        if TAPS:                                                  # round 19: --taps a b c (1-based block numbers)
+            self.blocks = dict(zip(('early', 'mid', 'late'), TAPS))
         self.names = {r: f'blk{b}' for r, b in self.blocks.items()}
+        self.tap_norm = TAP_NORM                                  # round 18: final LayerNorm on each tapped block
         self._cache = {}
         for i, blk in enumerate(self.net.blocks):
             blk.register_forward_hook(lambda m, inp, out, i=i: self._cache.__setitem__(i + 1, out[0] if isinstance(out, tuple) else out))
-        print(f'[timm] {name}: patch {self.patch}, {L} blocks, taps {self.blocks}')
+        print(f'[timm] {name}: patch {self.patch}, {L} blocks, taps {self.blocks}, final norm on taps: {self.tap_norm}')
 
     @torch.no_grad()
     def forward(self, x):
@@ -494,10 +505,13 @@ class FrozenTimmViT(torch.nn.Module):
         h = w = s // self.patch
         self._cache.clear()
         self.net.forward_features(x)
-        tok = lambda b: self._cache[b][:, -h * w:, :].transpose(1, 2).reshape(x.shape[0], -1, h, w)
+        nrm = self.net.norm if (self.tap_norm and hasattr(self.net, 'norm')) else (lambda t: t)
+        tok = lambda b: nrm(self._cache[b])[:, -h * w:, :].transpose(1, 2).reshape(x.shape[0], -1, h, w)
         out = {r: tok(b) for r, b in self.blocks.items()}
         if getattr(self, 'all_layers', False):
             out['all'] = [tok(b) for b in range(1, len(self.net.blocks) + 1)]
+        for b in (MATCH_TAPS or ()):
+            out[f'x{b}'] = tok(b)
         return out
 
 
@@ -675,6 +689,20 @@ def procrustes(X, Y):
     return (U @ Vt).to(X.dtype)
 
 
+RIDGE_LAM = 0.1    # bayu_aemlin: ridge strength as a fraction of the mean per-dimension energy of X (fixed a priori;
+                   # offline the result is flat from 0.01 to 0.3)
+
+
+def ridge_map(X, Y, lam_frac=RIDGE_LAM):
+    """linear A minimising |X A - Y|^2 + lam |A - I|^2: a general linear map (rotation, scaling, shear) pulled
+    toward the identity, lam = lam_frac * trace(X'X) / r."""
+    Xd, Yd = X.double(), Y.double()
+    r = Xd.shape[1]
+    lam = lam_frac * float((Xd * Xd).sum()) / r
+    I = torch.eye(r, dtype=Xd.dtype, device=Xd.device)
+    return torch.linalg.solve(Xd.t() @ Xd + lam * I, Xd.t() @ Yd + lam * I).to(X.dtype)
+
+
 def sp_proc(Zs, Zq, bl, cfg, seed, wp):
     m, V = pca_basis(torch.cat([Zs, Zq]), cfg.proc_r, seed)
     xs, xq = (Zs - m) @ V, (Zq - m) @ V
@@ -806,6 +834,87 @@ def crit_xknn(B, a_q, Ns, yh):
     s_fg = frac[:, fg].mean(1) if fg.any() else torch.full_like(nf, 0.5)
     s_bg = (1 - frac[:, bg]).mean(1) if bg.any() else torch.full_like(nf, 0.5)
     return 0.5 * q_side + 0.25 * (s_fg + s_bg)
+
+
+PPR_ALPHA = 0.15    # bayu_lcut: restart probability of personalised PageRank (the standard value, fixed a priori)
+
+
+def ppr_order(v10, W, alpha=PPR_ALPHA):
+    """seeded local ordering of the query tokens: personalised PageRank on the symmetrised raw kNN graph W (true
+    degrees), seeded by the positive part of the z-scored smoothed score, tokens ordered by p / degree (the sweep
+    order of Andersen, Chung & Lang 2006). Returns the order (best first) and the degrees."""
+    Ws = 0.5 * (W + W.t()).double()
+    d = Ws.sum(1).clamp(min=EPS)
+    s = ((v10 - v10.mean()) / v10.std().clamp(min=EPS)).clamp(min=0).double()
+    s = s / s.sum().clamp(min=EPS) if float(s.sum()) > 0 else torch.full_like(s, 1.0 / s.numel())
+    P = Ws / d[:, None]                                   # random walk, row-stochastic
+    n = Ws.shape[0]
+    # p = alpha s^T (I - (1 - alpha) P)^-1  (row vector)
+    p = alpha * torch.linalg.solve((torch.eye(n, dtype=Ws.dtype, device=Ws.device) - (1 - alpha) * P).t(), s)
+    return torch.argsort(p / d, descending=True), Ws, d
+
+
+def crit_lcut(v10, W, fracs, alpha=PPR_ALPHA):
+    """bayu_lcut judge: for each candidate size f, the CONDUCTANCE of the PPR sweep set of that size,
+    cut(S) / min(vol S, vol S-bar) on the raw graph; higher criterion = lower conductance = cleaner local cut."""
+    order, Ws, d = ppr_order(v10, W, alpha)
+    n = order.numel()
+    B = torch.zeros(len(fracs), n, dtype=Ws.dtype, device=Ws.device)
+    for i, f in enumerate(fracs):
+        B[i, order[:max(1, min(n - 1, int(round(f * n))))]] = 1.0
+    cut = ((B @ Ws) * (1 - B)).sum(1)
+    vol = B @ d
+    return -(cut / torch.minimum(vol, d.sum() - vol).clamp(min=EPS)).float()
+
+
+def _sym_deg(W):
+    Ws = 0.5 * (W + W.t()).float()
+    return Ws, Ws.sum(1).clamp(min=EPS)
+
+
+def crit_cond(B, W):
+    """conductance of each candidate on the raw graph (true degrees): -cut / min(vol S, vol S-bar)."""
+    Ws, d = _sym_deg(W)
+    cut = ((B @ Ws) * (1 - B)).sum(1)
+    vol = B @ d
+    return -(cut / torch.minimum(vol, d.sum() - vol).clamp(min=EPS))
+
+
+def crit_modularity(B, W):
+    """Newman modularity of the two-way split {S, S-bar} on the raw graph."""
+    Ws, d = _sym_deg(W)
+    m2 = d.sum()
+    q = 0.0
+    for M in (B, 1 - B):
+        q = q + ((M @ Ws) * M).sum(1) / m2 - ((M @ d) / m2) ** 2
+    return q
+
+
+def crit_assoc(B, W):
+    """one-sided normalised association of the candidate alone: assoc(S, S) / vol(S) (how self-contained S is,
+    whatever the rest of the image does)."""
+    Ws, d = _sym_deg(W)
+    return ((B @ Ws) * B).sum(1) / (B @ d).clamp(min=EPS)
+
+
+def crit_xknn_parts(B, a_q, Ns, yh):
+    """the two halves of crit_xknn: query side (balanced agreement with the kNN votes) and support side."""
+    nf, nb = B.sum(1).clamp(min=1), (1 - B).sum(1).clamp(min=1)
+    q_side = 0.5 * ((B @ a_q) / nf + ((1 - B) @ (1 - a_q)) / nb)
+    frac = B[:, Ns].mean(-1)
+    fg, bg = yh.bool(), ~yh.bool()
+    s_fg = frac[:, fg].mean(1) if fg.any() else torch.full_like(nf, 0.5)
+    s_bg = (1 - frac[:, bg]).mean(1) if bg.any() else torch.full_like(nf, 0.5)
+    return q_side, 0.5 * (s_fg + s_bg)
+
+
+def prior_correct(a_q, yh):
+    """bayu_kprior: the support-kNN foreground vote corrected for the support's class proportions (Bayes): the vote
+    rate a is compared with the support's foreground share pi, a' = (a / pi) / (a / pi + (1 - a) / (1 - pi)), so a
+    token counts as foreground (a' > 0.5) when its neighbourhood is more foreground than the support as a whole."""
+    pi = float(yh.float().mean().clamp(0.01, 0.99))
+    r1, r0 = a_q / pi, (1 - a_q) / (1 - pi)
+    return r1 / (r1 + r0).clamp(min=EPS)
 
 
 def ranks(x):
@@ -1138,6 +1247,21 @@ def net_input_size(net, base=400):
 
 
 @torch.no_grad()
+def split_features(net, x, scale):
+    """round 20: one backbone pass, two hypercolumns at the 'big' scale: z_graph from the default taps (query graph,
+    smoothing, size judges' graph) and z_match from MATCH_TAPS (every support <-> query similarity, the score,
+    alignment-EM). Each block unit-normalised, resized to the mid grid, concatenated, renormalised, as unit_maps."""
+    S = net_input_size(net)
+    xb = F.interpolate(x, (int(S * scale),) * 2, mode='bilinear', align_corners=False)
+    feats = net(xb)
+    z_graph = unit_maps(feats, ['concat'], net.names)['concat']
+    size = feats['mid'].shape[-2:]
+    parts = [F.normalize(F.interpolate(feats[f'x{b}'].float(), size, mode='bilinear', align_corners=True), dim=1)
+             for b in MATCH_TAPS]
+    return z_graph, F.normalize(torch.cat(parts, 1), dim=1)
+
+
+@torch.no_grad()
 def concat_features(net, x, mode, scale):
     """hypercolumn unit-token map [B,C,h,w] at one of three resolutions (no training, frozen backbone):
       base   the image at the backbone's native size (DINOv2 392px -> 28x28, ResNet-50 400px -> 25x25)
@@ -1148,6 +1272,14 @@ def concat_features(net, x, mode, scale):
     S = net_input_size(net)
     if mode == 'big':
         xb = F.interpolate(x, (int(S * scale),) * 2, mode='bilinear', align_corners=False)
+        if HC_GROUPS:
+            net.all_layers = True
+            feats = net(xb)
+            net.all_layers = False
+            size = feats['mid'].shape[-2:]
+            nz = lambda f: F.normalize(F.interpolate(f.float(), size, mode='bilinear', align_corners=True), dim=1)
+            parts = [F.normalize(torch.stack([nz(feats['all'][b - 1]) for b in grp]).mean(0), dim=1) for grp in HC_GROUPS]
+            return F.normalize(torch.cat(parts, 1), dim=1)
         return unit_maps(net(xb), ['concat'], net.names)['concat']
     xs = F.interpolate(x, (S, S), mode='bilinear', align_corners=False)
     z0 = unit_maps(net(xs), ['concat'], net.names)['concat']
@@ -2102,7 +2234,227 @@ def analyse_bank(dump, cfg):
 
 TARGETS = ['fss', 'deepglobe', 'isic', 'lung']
 TNAME = {'fss': 'FSS-1000', 'deepglobe': 'DeepGlobe', 'isic': 'ISIC', 'lung': 'ChestXray', 'pascal': 'Pascal'}
-VARIANTS = ['glob', 'wpro', 'fix1', 'fix2', 'fix3', 'fix4', 'fix5', 'fixall', 'bay', 'bayu', 'glob_fill', 'bayu_fill']
+VARIANTS = ['glob', 'wpro', 'fix1', 'fix2', 'fix3', 'fix4', 'fix5', 'fixall', 'bay', 'bayu', 'glob_fill', 'bayu_fill', 'raw_last', 'raw_hyper', 'raw_nn',
+            'bayu_nr', 'bayu_nr_fill', 'bayu_3j', 'bayu_3j_fill', 'bayu_seg', 'bayu_seg_fill',
+            'bayu_segsize', 'bayu_segsize_fill', 'bayu_seg128', 'bayu_seg128_fill', 'bayu_segvote', 'bayu_segvote_fill',
+            'bayu_dir', 'bayu_dir_fill', 'bayu_rs', 'bayu_rs_fill', 'bayu_rsd', 'bayu_rsd_fill',
+            'bayu_qo', 'bayu_qo_fill', 'bayu_ps', 'bayu_ps_fill', 'bayu_ml', 'bayu_ml_fill',
+            'bayu_L6', 'bayu_L6_fill', 'bayu_L12', 'bayu_L12_fill', 'bayu_mlsoft', 'bayu_mlsoft_fill',
+            'bayu_sp', 'bayu_sp_fill', 'bayu_loo', 'bayu_loo_fill', 'bayu_loosp', 'bayu_loosp_fill',
+            'bayu_rr3', 'bayu_rr3_fill', 'bayu_rrb', 'bayu_rrb_fill', 'bayu_aem', 'bayu_aem_fill',
+            'bayu_aem1', 'bayu_aem1_fill', 'bayu_aem4', 'bayu_aem4_fill', 'bayu_aemc', 'bayu_aemc_fill',
+            'bayu_aemb', 'bayu_aemb_fill', 'bayu_aemw', 'bayu_aemw_fill', 'bayu_aemr', 'bayu_aemr_fill',
+            'bayu_aemorc', 'bayu_aemorc_fill', 'bayu_pd', 'bayu_pd_fill',
+            'bayu_aemm', 'bayu_aemm_fill', 'bayu_aemq', 'bayu_aemq_fill', 'bayu_mlaem', 'bayu_mlaem_fill',
+            'bayu_mode', 'bayu_mode_fill', 'bayu_modes', 'bayu_modes_fill', 'bayu_aemmode', 'bayu_aemmode_fill',
+            'bayu_aemx0', 'bayu_aemx0_fill', 'bayu_aemlin', 'bayu_aemlin_fill',
+            'bayu_aems', 'bayu_aems_fill', 'bayu_aemlins', 'bayu_aemlins_fill',
+            'bayu_lcut', 'bayu_lcut_fill', 'bayu_kprior', 'bayu_kprior_fill', 'bayu_lk', 'bayu_lk_fill']
+SP_ITERS = 2
+AEM_ITERS = 2
+PS_MIN = 10       # bayu_aems / bayu_aemlins: fewest kept pairs for a support image to get its own map (fixed a priori)
+
+
+MODE_PROM = 0.03   # a mode = local maximum of the normalised judge weight over size with prominence >= 0.03
+MODE_RING = 3      # boundary ring width in pixels at 112 x 112 (scaled to the image)
+
+
+def _ring_drop(Gf, mask, H, W):
+    """score drop across a mask's boundary: mean of Gf in a thin ring inside minus a thin ring outside, over Gf's
+    standard deviation. Within-image evidence only."""
+    r = max(1, int(round(MODE_RING * max(H, W) / 112)))
+    m = mask.float()[None, None]
+    dil = F.max_pool2d(m, 2 * r + 1, stride=1, padding=r)[0, 0] > 0.5
+    ero = -F.max_pool2d(-m, 2 * r + 1, stride=1, padding=r)[0, 0] > 0.5
+    inn, out = mask & ~ero, dil & ~mask
+    if int(inn.sum()) == 0 or int(out.sum()) == 0:
+        return -9.0
+    return float((Gf[inn].mean() - Gf[out].mean()) / Gf.std().clamp(min=1e-9))
+
+
+def mode_cut(v10, Gf, fr, wa, wb, rule, H, W):
+    """bayu's size, chosen between the modes of its judge weight instead of averaged across them. Modes: peaks of
+    the normalised weight over the 40 candidate sizes; each mode's size = bayu's consensus inside its basin.
+      'ncut'  the mode holding most of the normalised-cut judge's weight (within-image evidence)
+      'ncut+' the normalised-cut mode if it also has the sharper boundary than the support-kNN mode; otherwise the
+              mode with the most combined weight"""
+    from scipy.signal import find_peaks
+    w = wa + wb
+    wn = w / w.sum()
+    pk, _ = find_peaks(np.r_[0, wn, 0], prominence=MODE_PROM)
+    pk = pk - 1
+    if len(pk) == 0:
+        pk = np.array([int(np.argmax(wn))])
+    edges = [0] + [int(pk[i] + np.argmin(wn[pk[i]:pk[i + 1] + 1])) for i in range(len(pk) - 1)] + [len(wn)]
+    C = []
+    for i in range(len(pk)):
+        a, b = edges[i], edges[i + 1]
+        f = float(bay_size(fr[a:b], w[a:b]))
+        t = torch.quantile(v10, float(np.clip(1 - f, 0, 1)))
+        C.append(dict(t=t, na=wa[a:b].sum() / wa.sum(), nb=wb[a:b].sum() / max(wb.sum(), 1e-12), m=Gf > t))
+    ca = max(C, key=lambda c: c['na'])
+    if rule == 'ncut':
+        return ca['t']
+    cb = max(C, key=lambda c: c['nb'])
+    if ca is cb or _ring_drop(Gf, ca['m'], H, W) >= _ring_drop(Gf, cb['m'], H, W):
+        return ca['t']
+    return max(C, key=lambda c: c['na'] + c['nb'])['t']
+
+
+def cut_labels(v10, f):
+    """query tokens inside bayu's cut: the top round(f * N) of the smoothed score"""
+    k = max(1, min(v10.numel() - 1, int(round(f * v10.numel()))))
+    lab = torch.zeros(v10.numel(), dtype=torch.bool, device=v10.device)
+    lab[torch.argsort(v10, descending=True)[:k]] = True
+    return lab
+# arm -> (rounds, pair rule). 'hard': keep pairs whose two ends agree with the cut; 'conf': same, query end far from the
+# cut; 'bal': same, equal fg / bg pair counts (most confident kept); 'soft': all pairs, weighted by agreement
+# probability; 'rematch': mutual NN re-matched inside the predicted classes; 'oracle': TRUE query labels (diagnostic).
+AEM_ARMS = {'bayu_aem': (AEM_ITERS, 'hard'), 'bayu_aem1': (1, 'hard'), 'bayu_aem4': (4, 'hard'),
+            'bayu_aemc': (2, 'conf'), 'bayu_aemb': (2, 'bal'), 'bayu_aemw': (2, 'soft'),
+            'bayu_aemr': (2, 'rematch'), 'bayu_aemorc': (2, 'oracle'),
+            'bayu_aemm': (2, 'marg'), 'bayu_aemq': (2, 'margw')}
+SIZE_DUMP = None   # size dump (round 21): a list -> one record per episode for bayu_aemlins, else off
+HC_GROUPS = None   # round 23 (--hc): hypercolumn of block GROUPS, e.g. [[1,2,3,4],[5,6,7,8],[9,10,11,12]];
+                   # each block unit-normalised, averaged within its group, renormalised, groups concatenated
+FEAT_DUMP = None   # feature dump (round 24): a list -> aligned support / query tokens per episode, else off
+FEAT_PCA = 128     # feature dump: PCA dimensions (per episode, joint support + query)
+BLOCK_DUMP = None  # per-block dump (round 23): a list -> one record per episode, else off
+DUMP_NOW = [False] # set only around the method arm's own run_bay calls
+LAST_BAY = {}      # the last run_bay call's size evidence (filled only while SIZE_DUMP is a list)
+PAIR_DUMP = []   # bayu_pd: one record per episode (see pair_record)
+
+
+@torch.no_grad()
+def pair_record(z, Zq, Zs, ys, G, v10, f, mq, size, n_shot):
+    """everything needed to design and score a pair rule offline. Pairs = the mutual-NN pairs Procrustes is fitted on.
+    Per pair: indices, cosine, ratio-test gaps on both sides, whether the same pair is also a mutual NN in each single
+    layer, the query end's rank under bayu's smoothed score (cut = rank < k), labels (support; TRUE query, to measure),
+    and the 32-d PCA coordinates of both ends. Per episode: support class means in PCA space, bayu's rotation, and on a
+    half-resolution grid of query tokens the terms that give the prototype score for ANY rotation R:
+        score(R) = base + ((mf - mb) @ R) . zV        (exact up to the per-token renormalisation in _apply)"""
+    f16 = lambda t: t.detach().float().cpu().numpy().astype(np.float16)
+    ia, ib = G['ia'], G['ib']
+    N = Zq.shape[0]
+    ysb = ys >= 0.5
+    yq = down_mask(mq[None].float(), size).reshape(-1) >= 0.5
+    sim = (Zs[ia] * Zq[ib]).sum(1)
+    tq = (Zq[ib] @ Zs.t()).topk(2, dim=1).values
+    ts = (Zs[ia] @ Zq.t()).topk(2, dim=1).values
+    C = z.shape[1] // 3
+    inl = []
+    for l in range(3):
+        zl = F.normalize(z[:, l * C:(l + 1) * C], dim=1)
+        Zql, Zsl = tok(zl[:1]), tok(zl[1:])
+        a_l, b_l = mutual_nn_pairs(Zsl, Zql)
+        keys = a_l.long() * N + b_l.long()
+        inl.append(torch.isin(ia.long() * N + ib.long(), keys))
+    order = torch.argsort(v10, descending=True)
+    rank = torch.empty_like(order)
+    rank[order] = torch.arange(N, device=order.device)
+    h, w = int(size[0]), int(size[1])
+    gy, gx = torch.meshgrid(torch.arange(0, h, 2, device=Zq.device), torch.arange(0, w, 2, device=Zq.device), indexing='ij')
+    sub = (gy * w + gx).reshape(-1)
+    mf, mb = G['xs'][ysb].mean(0), G['xs'][~ysb].mean(0)
+    pf, pb = protos_flat(Zs, ys)
+    zV = Zq[sub] @ G['V']
+    base = Zq[sub] @ (pf - pb) - zV @ (mf - mb)
+    return dict(ia=ia.cpu().numpy().astype(np.int32), ib=ib.cpu().numpy().astype(np.int32), sim=f16(sim),
+                gap_q=f16(tq[:, 0] - tq[:, 1]), gap_s=f16(ts[:, 0] - ts[:, 1]),
+                in_l6=inl[0].cpu().numpy(), in_l9=inl[1].cpu().numpy(), in_l12=inl[2].cpu().numpy(),
+                rank_q=rank[ib].cpu().numpy().astype(np.int32), k=int(round(f * N)), N=N, h=h, w=w, n_shot=n_shot,
+                ys_p=ysb[ia].cpu().numpy(), yq_p=yq[ib].cpu().numpy(), xs_p=f16(G['xs'][ia]), xq_p=f16(G['xq'][ib]),
+                mf=f16(mf), mb=f16(mb), R0=f16(G['R']), zV=f16(zV), base=f16(base), gt_sub=yq[sub].cpu().numpy(),
+                v10_sub=f16(v10[sub]), f=float(f), sub_rank=rank[sub].cpu().numpy().astype(np.int32))
+
+
+GT_Q = {}   # the driver may put the query mask here for DIAGNOSTICS ONLY (purity, AUC, the oracle arm)
+
+
+def tok_auc(s, y):
+    s, y = s.float(), y.bool()
+    p, n = int(y.sum()), int((~y).sum())
+    if p == 0 or n == 0:
+        return float('nan')
+    r = torch.empty_like(s)
+    r[torch.argsort(s)] = torch.arange(1, s.numel() + 1, device=s.device, dtype=s.dtype)
+    return float((r[y].sum() - p * (p + 1) / 2) / (p * n))
+SP_STATE = {}
+
+
+@torch.no_grad()
+def loo_ratio(Zq_, Zs_, ys_, yq_, cfg, seed):
+    """bayu on a support image treated as the query (token level, same steps as run_bay with union=True), compared
+    with that support's TRUE mask: returns best size / bayu size, or None if the mask is empty or full."""
+    yq = yq_ >= 0.5
+    if int(yq.sum()) == 0 or int(yq.sum()) == yq.numel():
+        return None
+    Wq_, _, _ = build_graph(Zq_, 'pmi', cfg.ncut_k, cfg.tau)
+    mu_, U_ = query_eig(Wq_)
+    Zs2, _ = proc_glob(Zs_, Zq_, cfg, seed)
+    plain = Zq_ @ Zs2.t()
+    d_m, _ = m_direction(Zq_, Zs2, ys_, plain, cfg)
+    a_q, Ns, yh = knn_from_sim(plain, ys_, cfg.xknn_k)
+    v = fused_scores(Zq_, Zs2, ys_, d_m, plain, cfg, seed)['dir+pix'].reshape(-1).float()
+    v10 = U_ @ ((U_.t() @ v) / (1 + cfg.alpha * (1 - mu_)))
+    _, B = level_sets(v, LEVELS)
+    _, B10 = level_sets(v10, LEVELS)
+    hw = Zq_.shape[0]
+    g = 1.0 - float(np.prod([1.0 - float(((a <= 0.1) | (a >= 0.9)).float().mean()) for a in
+                             (knn_from_sim(plain[:, j * hw:(j + 1) * hw], ys_[j * hw:(j + 1) * hw], cfg.xknn_k)[0]
+                              for j in range(Zs2.shape[0] // hw))]))
+    w = (torch.exp(-ranks(crit_ncut(B, Wq_)) / 2) + g * torch.exp(-ranks(crit_xknn(B, a_q, Ns, yh)) / 2)).cpu().numpy()
+    f = bay_size(B10.float().mean(1).cpu().numpy(), w)
+    inter = (B10.bool() & yq[None]).sum(1).float()
+    union = (B10.bool() | yq[None]).sum(1).float()
+    fb = float(B10.float().mean(1)[int(torch.argmax(inter / union.clamp(min=1)))])
+    return fb / max(f, 1e-6)
+
+
+@torch.no_grad()
+def readout_agreement(Zq, Zs2, ys, v10, Gf, size, cfg, seed, R=112):
+    """for each of bayu's 40 candidates (Gf thresholded at v10's LEVELS quantiles): mean over six readouts of the
+    best IoU with that readout's own 40-size mask family (all at RxR)."""
+    ysb = ys >= 0.5
+    plain = Zq @ Zs2.t()
+    pf, pb = protos_flat(Zs2, ys)
+    dm, _ = m_direction(Zq, Zs2, ys, plain, cfg)
+    sc = {'dir': Zq @ dm, 'proto': Zq @ pf - Zq @ pb}
+    Mf, Mb = {'glob': Zq @ pf}, {'glob': Zq @ pb}
+    if ysb.sum() >= 9 and (~ysb).sum() >= 18:
+        Cf_ = spherical_kmeans(Zs2[ysb], 9, seed=seed)
+        Cb_ = spherical_kmeans(Zs2[~ysb], 18, seed=seed + 1)
+        Mf['reg'], Mb['reg'] = (Zq @ Cf_.t()).max(1).values, (Zq @ Cb_.t()).max(1).values
+    else:
+        Mf['reg'], Mb['reg'] = Mf['glob'], Mb['glob']
+    Mf['pix'], Mb['pix'] = masked_max(plain, ysb), masked_max(plain, ~ysb)
+    sc['reg'] = Mf['reg'] - Mb['reg']
+    sc['pix'] = Mf['pix'] - Mb['pix']
+    om = []
+    for m_ in ('glob', 'reg', 'pix'):
+        P = Mf[m_] > Mb[m_]
+        om.append(float(Mf[m_][P].mean() - Mf[m_][~P].mean()) if P.any() and (~P).any() else 0.0)
+    om = torch.softmax(torch.tensor(om), 0).tolist()
+    sc['hpm'] = sum(o_ * (Mf[m_] - Mb[m_]) for o_, m_ in zip(om, ('glob', 'reg', 'pix')))
+    rq = plain.topk(min(10, plain.shape[1]), 1).values.mean(1, keepdim=True)
+    rs = plain.topk(min(10, plain.shape[0]), 0).values.mean(0, keepdim=True)
+    cs = 2 * plain - rq - rs
+    sc['csls'] = masked_topk_mean(cs, ysb, 5) - masked_topk_mean(cs, ~ysb, 5)
+    q = torch.tensor([1 - f for f in LEVELS], device=v10.device, dtype=torch.float32)
+    G = F.adaptive_avg_pool2d(Gf.float()[None, None], (R, R))[0, 0]
+    C = (G.reshape(1, -1) > torch.quantile(v10.float(), q)[:, None]).float()
+    ag = torch.zeros(len(LEVELS), device=v10.device)
+    for s_ in sc.values():
+        u = F.interpolate(s_.float().reshape(1, 1, *size), (R, R), mode='bilinear', align_corners=True).reshape(-1)
+        Rm = (u[None] > torch.quantile(u, q)[:, None]).float()
+        inter = C @ Rm.t()
+        uni = C.sum(1)[:, None] + Rm.sum(1)[None] - inter
+        ag += (inter / uni.clamp(min=1)).max(1).values
+    return (ag / len(sc)).cpu().numpy()
+
+
+DIAG = {}   # per-episode diagnostics of the last predict() call (read and cleared by the screen driver)
+RAW_VARIANTS = ['raw_last', 'raw_hyper', 'raw_nn']   # baselines: the frozen backbone with NO method on top
 FIXES = {'fix1': {'align'}, 'fix2': {'judge'}, 'fix3': {'pershot'}, 'fix4': {'ncutraw'}, 'fix5': {'levels'},
          'fixall': {'align', 'judge', 'pershot', 'ncutraw', 'levels'}}
 LEVELS98 = list(np.geomspace(0.005, 0.98, 40))
@@ -2141,40 +2493,195 @@ def proc_pershot(Zs, Zq, cfg, seed):
 
 
 @torch.no_grad()
+def raw_proto_mask(z, ms, H, W):
+    """the plain training-free baseline: masked-average fg / bg prototypes from the support (PANet-style, nothing
+    learned, no alignment, no graph, no size rule); each query token takes the nearer prototype by cosine, the score
+    cos(fg) - cos(bg) is upsampled bilinearly to the image and cut at 0."""
+    size = z.shape[-2:]
+    Zq, Zs = tok(z[:1]), tok(z[1:])
+    pf, pb = protos_flat(Zs, down_mask(ms, size).reshape(-1))
+    return upsample((Zq @ pf - Zq @ pb).reshape(size), (H, W)) > 0
+
+
+@torch.no_grad()
+def raw_predict(net, x, ms, H, W, cfg, z_big=None):
+    """baselines without the method, only those listed in cfg.variants:
+      raw_last   last block (ViT-B block 12 / ResNet layer4) at the backbone's native input (DINOv2 392px -> 28x28),
+                 two support prototypes, nearer prototype wins -- 'the frozen backbone alone'
+      raw_hyper  the method's own features (hypercolumn 6/9/12 at 784px -> 56x56), same two-prototype read-out
+                 -- isolates what the method adds beyond its features
+      raw_nn     the method's features, nearest support token: max cos to support fg minus max cos to support bg > 0"""
+    out = {}
+    if 'raw_last' in cfg.variants:
+        S0 = net_input_size(net)
+        xs = F.interpolate(x, (S0, S0), mode='bilinear', align_corners=False)
+        out['raw_last'] = raw_proto_mask(F.normalize(net(xs)['late'].float(), dim=1), ms, H, W)
+    if 'raw_hyper' in cfg.variants or 'raw_nn' in cfg.variants:
+        z = z_big if z_big is not None else concat_features(net, x, 'big', cfg.scale)
+        if 'raw_hyper' in cfg.variants:
+            out['raw_hyper'] = raw_proto_mask(z, ms, H, W)
+        if 'raw_nn' in cfg.variants:
+            size = z.shape[-2:]
+            Zq, Zs = tok(z[:1]), tok(z[1:])
+            fg = down_mask(ms, size).reshape(-1) >= 0.5
+            sim = Zq @ Zs.t()
+            out['raw_nn'] = upsample((masked_max(sim, fg) - masked_max(sim, ~fg)).reshape(size), (H, W)) > 0
+    return out
+
+
 def predict(net, x, ms, H, W, cfg, ep_seed):
     """locked method -> {variant: bool mask [H,W]}"""
+    if getattr(cfg, 'raw_only', False):
+        return raw_predict(net, x, ms, H, W, cfg)
     rgb_mean = torch.tensor([0.485, 0.456, 0.406], device=x.device)[:, None, None]
     rgb_std = torch.tensor([0.229, 0.224, 0.225], device=x.device)[:, None, None]
     grey = (x[0] * rgb_std + rgb_mean).clamp(0, 1).mean(0)
-    z = concat_features(net, x, 'big', cfg.scale)
+    if MATCH_TAPS:
+        z_graph, z = split_features(net, x, cfg.scale)
+    else:
+        z = concat_features(net, x, 'big', cfg.scale)
+        z_graph = z
     size = z.shape[-2:]
     Zq, Zs = tok(z[:1]), tok(z[1:])
     ys = down_mask(ms, size).reshape(-1)
+    ys_all = ys
     ys_area = down_mask_area(ms, size).reshape(-1)
-    Wq, Wq_raw, _ = build_graph(Zq, 'pmi', cfg.ncut_k, cfg.tau)
+    Wq, Wq_raw, _ = build_graph(tok(z_graph[:1]), 'pmi', cfg.ncut_k, cfg.tau)   # query graph: default taps
     mu, U = query_eig(Wq)
 
-    def run_bay(Zs2, union=False):
+    seg_cache = {}
+
+    def segments(k):
+        """query tokens -> segment index: spherical k-means on the query's own features (k centroids). The
+        dynamics probe found the query's own structure near perfect (kNN on its own mask: AUC >= 98.5 in every
+        domain) while support -> query transfer is noisy per token (DeepGlobe 67.6, Pascal 88.7)."""
+        if k not in seg_cache:
+            C = spherical_kmeans(Zq, k, seed=ep_seed)
+            seg_cache[k] = (Zq @ C.t()).argmax(1)
+        return seg_cache[k]
+
+    def seg_mix(v, src=None, k=None):
+        """each token's score mixed with the mean of `src` (default: the score itself) over its query segment, both
+        z-scored: the support's evidence is pooled over a whole query segment instead of read token by token."""
+        lab = segments(k or cfg.seg_k)
+        src = v if src is None else src.float()
+        n = int(lab.max()) + 1
+        mean = torch.zeros(n, device=v.device).index_add_(0, lab, src) / torch.bincount(lab, minlength=n).clamp(min=1)
+        return (1 - cfg.seg_mix) * zs(v) + cfg.seg_mix * zs(mean[lab])
+
+    def judge_bank(B, B10, v10, a_q, Ns, yh, Zs2, ys_):
+        """size dump (round 22): every judge formulation, evaluated on the same 40 candidates, higher = better.
+        B = level sets of the raw score (what bayu judges), B10 = level sets of the smoothed score (what is cut)."""
+        c = lambda t: t.float().cpu().numpy().astype(np.float32)
+        ap = prior_correct(a_q, yh)
+        J = {}
+        for tag, BB in (('raw', B), ('sm', B10)):
+            J[f'ncut_{tag}'] = c(crit_ncut(BB, Wq))                  # current (Sinkhorn graph, equal degrees)
+            J[f'ncutdeg_{tag}'] = c(crit_ncut(BB, Wq_raw))           # true degrees
+            J[f'cond_{tag}'] = c(crit_cond(BB, Wq_raw))              # conductance
+            J[f'modul_{tag}'] = c(crit_modularity(BB, Wq_raw))       # Newman modularity
+            J[f'assoc_{tag}'] = c(crit_assoc(BB, Wq_raw))            # one-sided association
+            J[f'knn_{tag}'] = c(crit_xknn(BB, a_q, Ns, yh))          # current support-kNN
+            J[f'knnp_{tag}'] = c(crit_xknn(BB, ap, Ns, yh))          # prior-corrected votes
+            qs, ss = crit_xknn_parts(BB, a_q, Ns, yh)
+            qp, _ = crit_xknn_parts(BB, ap, Ns, yh)
+            J[f'knnq_{tag}'], J[f'knns_{tag}'], J[f'knnpq_{tag}'] = c(qs), c(ss), c(qp)
+            J[f'cyc_{tag}'] = c(cycle_scores(Zq, Zs2, ys_, BB, ms.shape[0]))   # query candidate -> segment support
+        for a_ in (0.05, 0.15, 0.3):
+            J[f'lcut{int(a_ * 100):02d}'] = c(crit_lcut(v10, Wq_raw, LEVELS, a_))
+        return J
+
+    def run_bay(Zs2, union=False, raw_ncut=False, judges3=False, seg=None, reseed=0, nopix=False, qo=False, ysx=None,
+                vin=None, ret=False, fscale=1.0, mode_rule=None, lcut=False, kprior=False):
+        """seg: None, or {'k': segments, 'src': 'v' (pool the score) | 'aq' (pool the support kNN vote),
+        'size_only': True -> the pooled score decides only the SIZE; the shape is cut from the original score}."""
         """glob's score and candidates; the size is bay's consensus, the cut a threshold on v10.
         union: cross-kNN weighted by g = 1 - prod_i (1 - decisiveness of support image i) (bayu)."""
+        ys = ys_all if ysx is None else ysx                 # ysx: labels of a subset of the supports (per-support runs)
         plain = Zq @ Zs2.t()
         d_m, _ = m_direction(Zq, Zs2, ys, plain, cfg)
         a_q, Ns, yh = knn_from_sim(plain, ys, cfg.xknn_k)
         v = fused_scores(Zq, Zs2, ys, d_m, plain, cfg, ep_seed)['dir+pix'].reshape(-1).float()
-        v10 = U @ ((U.t() @ v) / (1 + cfg.alpha * (1 - mu)))
-        _, B = level_sets(v, LEVELS)
-        _, B10 = level_sets(v10, LEVELS)
-        rn, rx = ranks(crit_ncut(B, Wq)), ranks(crit_xknn(B, a_q, Ns, yh))
+        sm = lambda s: U @ ((U.t() @ s) / (1 + cfg.alpha * (1 - mu)))
+        # trace probe (seed 0, 100 episodes): the top / bottom tokens of the smoothed score are purer seeds than the
+        # mutual-NN seeds in every domain (fg purity DG 55.6 -> 63.8, ISIC 73.6 -> 93.6, Pascal 65.2 -> 78.2), and
+        # once the direction is right the pixel term costs a lot (true seed labels: DG 76.6 without it vs 62.8 with).
+        d_cur = d_m
+        if reseed:
+            fq0, bq0 = query_seeds(Zq, Zs2, ys, plain, cfg)
+            nf, nb = max(int(fq0.sum()), 1), max(int(bq0.sum()), 1)
+            pf_s, pb_s = protos_flat(Zs2, ys)
+            for _ in range(reseed):
+                o = torch.argsort(sm(v))
+                fgr = torch.zeros_like(fq0)
+                bgr = torch.zeros_like(bq0)
+                fgr[o[-nf:]] = True
+                bgr[o[:nb]] = True
+                d_cur = dir_from_seeds(Zq, fgr, bgr, pf_s, pb_s)
+                v = fused_scores(Zq, Zs2, ys, d_cur, plain, cfg, ep_seed)['dir+pix'].reshape(-1).float()
+        if nopix:
+            v = (Zq @ d_cur).float()
+        if vin is not None:                                 # an externally built score (self-prototype arm)
+            v = vin.float()
+        v_size = v
+        if seg is not None:
+            v_size = seg_mix(v, a_q if seg.get('src') == 'aq' else None, seg.get('k'))
+            if not seg.get('size_only'):
+                v = v_size
+        v10 = sm(v)
+        v10s = v10 if v_size is v else sm(v_size)
+        _, B = level_sets(v_size, LEVELS)
+        _, B10 = level_sets(v10s, LEVELS)
+        fr = B10.float().mean(1)
+        if qo:
+            # query-only size evidence: level sets of the leading non-trivial eigenvectors of the query graph (its own
+            # natural partitions; no support involved except to orient each one by its correlation with the score).
+            # Same judges, one consensus over all candidates; the shape is still cut from v10.
+            extra = []
+            for k_ in range(1, 1 + cfg.qo_k):
+                e = U[:, k_]
+                if float(((e - e.mean()) * (v10 - v10.mean())).sum()) < 0:
+                    e = -e
+                extra.append(level_sets(e, LEVELS)[1])
+            B = torch.cat([B] + extra)
+            fr = torch.cat([fr] + [Be.mean(1) for Be in extra])
+        rn = ranks(crit_lcut(v10, Wq_raw, LEVELS)) if lcut else ranks(crit_ncut(B, Wq_raw if raw_ncut else Wq))
+        rx = ranks(crit_xknn(B, prior_correct(a_q, yh) if kprior else a_q, Ns, yh))
+        rn2 = ranks(crit_ncut(B, Wq_raw)) if judges3 else None
         g = 1.0
         if union:
             hw = Zq.shape[0]
             g = 1.0 - float(np.prod([1.0 - float(((a <= 0.1) | (a >= 0.9)).float().mean()) for a in
                                      (knn_from_sim(plain[:, j * hw:(j + 1) * hw], ys[j * hw:(j + 1) * hw], cfg.xknn_k)[0]
                                       for j in range(Zs2.shape[0] // hw))]))
-        w = (torch.exp(-rn / 2) + g * torch.exp(-rx / 2)).cpu().numpy()
-        f = bay_size(B10.float().mean(1).cpu().numpy(), w)
+        w = torch.exp(-rn / 2) + g * torch.exp(-rx / 2)
+        if judges3:
+            w = w + torch.exp(-rn2 / 2)                     # both ncut judges: Sinkhorn graph and raw weights
+        w = w.cpu().numpy()
+        f = bay_size(fr.cpu().numpy(), w)
+        f = float(np.clip(f * fscale, BAY_GRID[0], BAY_GRID[-1]))   # fscale: size correction (leave-one-out arm)
         t = torch.quantile(v10, float(np.clip(1 - f, 0, 1)))
         Gf = guided_filter(grey, upsample(v10.reshape(size), (H, W)), cfg.gf_r, cfg.gf_eps)
+        if isinstance(SIZE_DUMP, list) and DUMP_NOW[0]:  # size dump: everything the size decision saw (no labels here)
+            h16 = lambda q: q.detach().float().cpu().numpy().astype(np.float16)
+            LAST_BAY.clear()
+            LAST_BAY.update(v=h16(v), v10=h16(v10), a_q=h16(a_q), fr=fr.cpu().numpy().astype(np.float32),
+                            cn=crit_ncut(B, Wq_raw if raw_ncut else Wq).float().cpu().numpy(),
+                            cx=crit_xknn(B, a_q, Ns, yh).float().cpu().numpy(), rn=rn.float().cpu().numpy(),
+                            rx=rx.float().cpu().numpy(), g=float(g), w=np.asarray(w, np.float32), f=float(f), t=float(t),
+                            pi_s=float(yh.float().mean()), pi_each=[float(q_) for q_ in
+                                yh.float().reshape(ms.shape[0], -1).mean(1)],
+                            J=judge_bank(B, B10, v10, a_q, Ns, yh, Zs2, ys),
+                            Gf100=h16(F.interpolate(Gf[None, None].float(), (100, 100), mode='area')[0, 0]),
+                            grey100=h16(F.interpolate(grey[None, None].float(), (100, 100), mode='area')[0, 0]),
+                            size=tuple(int(q) for q in size), HW=(int(H), int(W)), n_shot=int(ms.shape[0]))
+        if mode_rule is not None:                       # bayu_mode / bayu_modes: choose between weight modes
+            t = mode_cut(v10, Gf, fr.cpu().numpy(), torch.exp(-rn / 2).cpu().numpy(), (g * torch.exp(-rx / 2)).cpu().numpy(),
+                         mode_rule, H, W)
+        if ret == 'cands':
+            return Gf > t, v10, w, Gf
+        if ret:
+            return Gf > t, v, v10, f
         return Gf > t
 
     def run(Zs2, fx=frozenset()):
@@ -2207,6 +2714,485 @@ def predict(net, x, ms, H, W, cfg, ep_seed):
         out['bayu'] = run_bay(Zs_g, union=True)
     if 'bayu_fill' in cfg.variants:
         out['bayu_fill'] = fill_holes(out['bayu'], cfg.fill_frac)
+    # bayu_nr: bayu with the ncut judge on the RAW kNN weights (true degrees). On the Sinkhorn graph every degree is 1,
+    # so ncut becomes a ratio cut, which prefers balanced sizes; the dynamics probe found bayu's sizes compressed toward
+    # the middle (log-size slope 0.27 DeepGlobe, 0.52 ISIC, 0.47 Pascal). Smoothing keeps the Sinkhorn graph.
+    if 'bayu_nr' in cfg.variants or 'bayu_nr_fill' in cfg.variants:
+        out['bayu_nr'] = run_bay(Zs_g, union=True, raw_ncut=True)
+    if 'bayu_nr_fill' in cfg.variants:
+        out['bayu_nr_fill'] = fill_holes(out['bayu_nr'], cfg.fill_frac)
+    # bayu_3j: three judges, ncut on the Sinkhorn graph AND on the raw weights, plus cross-kNN (no new setting). Screen
+    # (seed 0, 50 episodes): the raw-weight ncut alone helps ISIC (+2.65 / +1.88) but hurts DeepGlobe 1-shot (-2.45).
+    if 'bayu_3j' in cfg.variants or 'bayu_3j_fill' in cfg.variants:
+        out['bayu_3j'] = run_bay(Zs_g, union=True, judges3=True)
+    if 'bayu_3j_fill' in cfg.variants:
+        out['bayu_3j_fill'] = fill_holes(out['bayu_3j'], cfg.fill_frac)
+    # bayu_seg: bayu on the score pooled over query segments (seg_k = 64, seg_mix = 0.5, fixed a priori).
+    if 'bayu_seg' in cfg.variants or 'bayu_seg_fill' in cfg.variants:
+        out['bayu_seg'] = run_bay(Zs_g, union=True, seg={'k': cfg.seg_k})
+    if 'bayu_seg_fill' in cfg.variants:
+        out['bayu_seg_fill'] = fill_holes(out['bayu_seg'], cfg.fill_frac)
+    # Screen 2 (seed 0, 50 episodes): bayu_seg helped Pascal / ISIC (+3.56 / +2.50 1-shot) and cost FSS / Lung
+    # (-2.58 / -0.55). Three ways to keep the gain without the cost:
+    #   bayu_segsize  the pooled score decides only the SIZE; the shape is cut from the original (sharp) score
+    #   bayu_seg128   finer segments (128): less blurring across object boundaries
+    #   bayu_segvote  pool the support's kNN vote (share of a token's 10 support neighbours that are fg) per segment
+    # bayu_qo: query-only candidates join bayu's consensus. bayu_ps (5-shot): bayu once per support image plus the
+    # pooled bayu, combined by a vote weighted by each mask's agreement (mean IoU) with the others, so a misleading
+    # support is outvoted (seed 1 structure probe: 24-26% of DeepGlobe 1-shot episodes are inverted by their support).
+    if 'bayu_qo' in cfg.variants or 'bayu_qo_fill' in cfg.variants:
+        out['bayu_qo'] = run_bay(Zs_g, union=True, qo=True)
+    if 'bayu_qo_fill' in cfg.variants:
+        out['bayu_qo_fill'] = fill_holes(out['bayu_qo'], cfg.fill_frac)
+    if 'bayu_ps' in cfg.variants or 'bayu_ps_fill' in cfg.variants:
+        pooled = out['bayu'] if 'bayu' in out else run_bay(Zs_g, union=True)
+        hwq = Zq.shape[0]
+        n_s = Zs_g.shape[0] // hwq
+        if n_s == 1:
+            out['bayu_ps'] = pooled
+        else:
+            masks = [run_bay(Zs_g[j * hwq:(j + 1) * hwq], union=True, ysx=ys_all[j * hwq:(j + 1) * hwq]) for j in range(n_s)]
+            Mk = torch.stack(masks + [pooled]).float().reshape(n_s + 1, -1)
+            inter = Mk @ Mk.t()
+            area = Mk.sum(1)
+            iou_m = inter / (area[:, None] + area[None] - inter).clamp(min=1)
+            wts = (iou_m.sum(1) - 1) / n_s                       # mean IoU with the other masks
+            out['bayu_ps'] = ((wts[:, None] * Mk).sum(0) / wts.sum().clamp(min=1e-8) > 0.5).reshape(pooled.shape)
+    if 'bayu_ps_fill' in cfg.variants:
+        out['bayu_ps_fill'] = fill_holes(out['bayu_ps'], cfg.fill_frac)
+    # bayu_ml: the front end (Procrustes, seeds, direction, dir+pix score) run on block 6, block 12 and the hypercolumn
+    # separately; all their candidates go to ONE bayu consensus with the SAME judges (ncut on the query graph,
+    # cross-kNN on the hypercolumn), so masks from different layers compete on equal terms. The shape is cut from the
+    # layer whose candidates carried most of the judges' weight. Dynamics probe (seed 0, 200 ep): blocks 6 and 12 fail
+    # on different episodes (rank corr. Lung 0.24, Pascal 0.70, DG 0.76); best layer per episode: DG 67.5 -> 73.8,
+    # Pascal 88.7 -> 93.2 support-prototype AUC; no fixed layer works (block 12: Lung 89.1).
+    ML_ARMS = ('bayu_ml', 'bayu_L6', 'bayu_L12', 'bayu_mlsoft')
+    if any(a_ in cfg.variants or a_ + '_fill' in cfg.variants for a_ in ML_ARMS + ('bayu_mlaem',)):
+        S0 = net_input_size(net)
+        xb = F.interpolate(x, (int(S0 * cfg.scale),) * 2, mode='bilinear', align_corners=False)
+        lm = unit_maps(net(xb), ['early', 'late'], net.names)
+        zl = {'L6': lm[net.names['early']], 'L12': lm[net.names['late']]}
+        for k_ in zl:
+            if zl[k_].shape[-2:] != size:
+                zl[k_] = F.normalize(F.interpolate(zl[k_], size, mode='bilinear', align_corners=True), dim=1)
+        sm_ = lambda s: U @ ((U.t() @ s) / (1 + cfg.alpha * (1 - mu)))
+        scores, feats_l = {}, {}
+        for name_, (Zq_l, (Zs2_l, G_l)) in (('hyper', (Zq, (Zs_g, Gp))),
+                                            *[(k_, (tok(zl[k_][:1]), proc_glob(tok(zl[k_][1:]), tok(zl[k_][:1]), cfg, ep_seed)))
+                                              for k_ in ('L6', 'L12')]):
+            feats_l[name_] = (Zq_l, Zs2_l, G_l)
+            pl = Zq_l @ Zs2_l.t()
+            dl, _ = m_direction(Zq_l, Zs2_l, ys, pl, cfg)
+            scores[name_] = fused_scores(Zq_l, Zs2_l, ys, dl, pl, cfg, ep_seed)['dir+pix'].reshape(-1).float()
+        # one set of judges for every layer: ncut on the query graph, cross-kNN on the hypercolumn
+        plain_h = Zq @ Zs_g.t()
+        a_q, Ns, yh = knn_from_sim(plain_h, ys, cfg.xknn_k)
+        hwq = Zq.shape[0]
+        g = 1.0 - float(np.prod([1.0 - float(((a <= 0.1) | (a >= 0.9)).float().mean()) for a in
+                                 (knn_from_sim(plain_h[:, j * hwq:(j + 1) * hwq], ys[j * hwq:(j + 1) * hwq], cfg.xknn_k)[0]
+                                  for j in range(Zs_g.shape[0] // hwq))]))
+        v10s, Bs, frs = {}, {}, {}
+        for name_, vl in scores.items():
+            v10s[name_] = sm_(vl)
+            Bs[name_] = level_sets(vl, LEVELS)[1]
+            frs[name_] = level_sets(v10s[name_], LEVELS)[1].float().mean(1)
+
+        def ml_cut(layers, soft=False):
+            """one bayu consensus over the candidates of `layers`; shape from the winning layer (or, soft, from the
+            weight-share blend of the layers' z-scored smoothed scores)."""
+            Ball = torch.cat([Bs[l_] for l_ in layers])
+            frall = torch.cat([frs[l_] for l_ in layers])
+            owner = np.concatenate([[i_] * Bs[l_].shape[0] for i_, l_ in enumerate(layers)])
+            wv = (torch.exp(-ranks(crit_ncut(Ball, Wq)) / 2) + g * torch.exp(-ranks(crit_xknn(Ball, a_q, Ns, yh)) / 2)).cpu().numpy()
+            f_ = bay_size(frall.cpu().numpy(), wv)
+            share = np.array([wv[owner == i_].sum() for i_ in range(len(layers))])
+            share = share / share.sum()
+            if soft:
+                vv = sum(float(share[i_]) * zs(v10s[l_]) for i_, l_ in enumerate(layers))
+            else:
+                vv = v10s[layers[int(np.argmax(share))]]
+            Gf_ = guided_filter(grey, upsample(vv.reshape(size), (H, W)), cfg.gf_r, cfg.gf_eps)
+            return Gf_ > torch.quantile(vv, float(np.clip(1 - f_, 0, 1))), share, f_
+
+        three = ['hyper', 'L6', 'L12']
+        m_, share, f_ml = ml_cut(three)
+        out['bayu_ml'] = m_
+        DIAG.update({f'ml_share_{l_}': float(s_) for l_, s_ in zip(three, share)})
+        DIAG['ml_win'] = three[int(np.argmax(share))]
+        DIAG['ml_frac'] = float(f_ml)
+        out['bayu_mlsoft'] = ml_cut(three, soft=True)[0]
+        single = {l_: ml_cut([l_]) for l_ in three}
+        out['bayu_L6'] = single['L6'][0]
+        out['bayu_L12'] = single['L12'][0]
+        # label-free per-layer reliability signals (round 8), stored for an offline selection study:
+        #   cyc / cycauc  CYCLE: the layer's own query mask -> query prototypes in that layer -> segment the SUPPORT
+        #                 (aligned, cut at 0) -> IoU with the support mask (mean over shots) / token AUC on the support
+        #   fit, mnn      Procrustes fit and mutual-NN rate of that layer's support -> query alignment
+        #   agree         mean IoU of the layer's mask with the other two layers' masks
+        #   bimod         bimodality of the layer's smoothed score (Otsu between-class share of variance)
+        pm = {l_: single[l_][0].reshape(-1).float() for l_ in three}
+        n_shot_ = Zs_g.shape[0] // hwq
+        ysb_ = ys >= 0.5
+        for l_ in three:
+            Zq_l, Zs2_l, G_l = feats_l[l_]
+            f_l = single[l_][2]
+            tm = v10s[l_] > torch.quantile(v10s[l_], float(np.clip(1 - f_l, 0, 1)))
+            if tm.any() and (~tm).any():
+                d_c = F.normalize(Zq_l[tm].mean(0), dim=0) - F.normalize(Zq_l[~tm].mean(0), dim=0)
+                su = Zs2_l @ d_c
+                pr = (su > 0).reshape(n_shot_, -1)
+                gtt = ysb_.reshape(n_shot_, -1)
+                DIAG[f'cyc_{l_}'] = float(((pr & gtt).sum(1).float() / (pr | gtt).sum(1).float().clamp(min=1)).mean())
+                DIAG[f'cycauc_{l_}'] = token_auc(su.float(), ysb_)
+            else:
+                DIAG[f'cyc_{l_}'], DIAG[f'cycauc_{l_}'] = 0.0, 0.5
+            DIAG[f'fit_{l_}'] = float(G_l['fit'])
+            DIAG[f'mnn_{l_}'] = float(G_l['mnn_rate'])
+            others = [o_ for o_ in three if o_ != l_]
+            DIAG[f'agree_{l_}'] = float(np.mean([float((pm[l_] * pm[o_]).sum() / ((pm[l_] + pm[o_]) > 0).float().sum().clamp(min=1))
+                                                 for o_ in others]))
+            DIAG[f'bimod_{l_}'] = float(bimodality(v10s[l_])[0])
+            DIAG[f'frac_{l_}'] = float(f_l)
+        for a_ in ML_ARMS:
+            if a_ + '_fill' in cfg.variants:
+                out[a_ + '_fill'] = fill_holes(out[a_], cfg.fill_frac)
+        # ---- bayu_mlaem: alignment-EM inside bayu_ml. The hypercolumn runs alignment-EM exactly as bayu_aem (2 rounds,
+        # pairs that agree with the cut); its final cut then cleans the pairs of block 6 and block 12 too (one Procrustes
+        # refit each), and the pooled-layer size consensus of bayu_ml runs on the three re-aligned scores, with the
+        # judges' support kNN taken from the re-aligned hypercolumn. Two passing pieces combined; nothing new tuned.
+        if 'bayu_mlaem' in cfg.variants or 'bayu_mlaem_fill' in cfg.variants:
+            ysb_ = ys >= 0.5
+            _, _, v10_, f_ = run_bay(Zs_g, union=True, ret=True)
+            Zs_h = Zs_g
+            for _ in range(AEM_ITERS):
+                yq_hat = cut_labels(v10_, f_)
+                ok = ysb_[Gp['ia']] == yq_hat[Gp['ib']]
+                if int(ok.sum()) < 3:
+                    break
+                Zs_h = _apply(Zs, Gp['xs'], Gp['V'], procrustes(Gp['xs'][Gp['ia'][ok]], Gp['xq'][Gp['ib'][ok]]))
+                _, _, v10_, f_ = run_bay(Zs_h, union=True, ret=True)
+            yq_hat = cut_labels(v10_, f_)
+            scores2, sup2 = {}, {'hyper': Zs_h}
+            for k_ in ('L6', 'L12'):
+                Zq_l, Zs2_l, G_l = feats_l[k_]
+                Zs_raw = tok(zl[k_][1:])
+                ok = ysb_[G_l['ia']] == yq_hat[G_l['ib']]
+                sup2[k_] = (_apply(Zs_raw, G_l['xs'], G_l['V'], procrustes(G_l['xs'][G_l['ia'][ok]], G_l['xq'][G_l['ib'][ok]]))
+                            if int(ok.sum()) >= 3 else Zs2_l)
+            for name_ in three:
+                Zq_l = feats_l[name_][0]
+                pl = Zq_l @ sup2[name_].t()
+                dl, _ = m_direction(Zq_l, sup2[name_], ys, pl, cfg)
+                scores2[name_] = fused_scores(Zq_l, sup2[name_], ys, dl, pl, cfg, ep_seed)['dir+pix'].reshape(-1).float()
+            plain2 = Zq @ Zs_h.t()
+            a2, N2, y2 = knn_from_sim(plain2, ys, cfg.xknn_k)
+            g2 = 1.0 - float(np.prod([1.0 - float(((a <= 0.1) | (a >= 0.9)).float().mean()) for a in
+                                      (knn_from_sim(plain2[:, j * hwq:(j + 1) * hwq], ys[j * hwq:(j + 1) * hwq], cfg.xknn_k)[0]
+                                       for j in range(Zs_h.shape[0] // hwq))]))
+            v2 = {l_: sm_(scores2[l_]) for l_ in three}
+            B2 = torch.cat([level_sets(scores2[l_], LEVELS)[1] for l_ in three])
+            fr2 = torch.cat([level_sets(v2[l_], LEVELS)[1].float().mean(1) for l_ in three])
+            own2 = np.concatenate([[i_] * len(LEVELS) for i_ in range(3)])
+            w2 = (torch.exp(-ranks(crit_ncut(B2, Wq)) / 2) + g2 * torch.exp(-ranks(crit_xknn(B2, a2, N2, y2)) / 2)).cpu().numpy()
+            f2 = bay_size(fr2.cpu().numpy(), w2)
+            sh2 = np.array([w2[own2 == i_].sum() for i_ in range(3)])
+            vv = v2[three[int(np.argmax(sh2))]]
+            Gf2 = guided_filter(grey, upsample(vv.reshape(size), (H, W)), cfg.gf_r, cfg.gf_eps)
+            out['bayu_mlaem'] = Gf2 > torch.quantile(vv, float(np.clip(1 - f2, 0, 1)))
+            DIAG['mlaem_win'] = three[int(np.argmax(sh2))]
+            if 'bayu_mlaem_fill' in cfg.variants:
+                out['bayu_mlaem_fill'] = fill_holes(out['bayu_mlaem'], cfg.fill_frac)
+    # trace arms: bayu_dir = mutual-NN seeds, direction only (no pixel term); bayu_rs = seeds re-taken once from the
+    # top / bottom tokens of the smoothed score (same counts), dir+pix; bayu_rsd = re-seeded, direction only.
+    for name, kw in (('bayu_dir', {'nopix': True}), ('bayu_rs', {'reseed': 1}), ('bayu_rsd', {'reseed': 1, 'nopix': True})):
+        if name in cfg.variants or name + '_fill' in cfg.variants:
+            out[name] = run_bay(Zs_g, union=True, **kw)
+        if name + '_fill' in cfg.variants:
+            out[name + '_fill'] = fill_holes(out[name], cfg.fill_frac)
+    # ---- bayu_sp: iterative self-prototyping (EM-style; idea of Fan et al. 2022, Self-Support FSS, training-free).
+    # Cut the query with bayu, build foreground / background prototypes from the QUERY's own tokens inside / outside the
+    # cut, score the query with that direction (no support -> query shift), mix it 50/50 (z-scored) with the support
+    # score, re-run bayu's size consensus; repeat SP_ITERS times. Settings fixed a priori, not tuned.
+    if any(a_ in cfg.variants for a_ in ('bayu_sp', 'bayu_sp_fill', 'bayu_loosp', 'bayu_loosp_fill')):
+        m_, v0, v10_, f_ = run_bay(Zs_g, union=True, ret=True)
+        for _ in range(SP_ITERS):
+            k_ = max(1, min(Zq.shape[0] - 1, int(round(f_ * Zq.shape[0]))))
+            o_ = torch.argsort(v10_, descending=True)
+            inn = torch.zeros(Zq.shape[0], dtype=torch.bool, device=Zq.device)
+            inn[o_[:k_]] = True
+            dq = F.normalize(Zq[inn].mean(0) - Zq[~inn].mean(0), dim=0)
+            vq_ = (Zq @ dq).float()
+            vmix = 0.5 * zs(v0) + 0.5 * zs(vq_)
+            m_, _, v10_, f_ = run_bay(Zs_g, union=True, ret=True, vin=vmix)
+        out['bayu_sp'] = m_
+        if 'bayu_sp_fill' in cfg.variants:
+            out['bayu_sp_fill'] = fill_holes(m_, cfg.fill_frac)
+        SP_STATE.update(vin=vmix)
+    # ---- bayu_loo (5-shot): leave-one-out size calibration on the supports. Each support in turn is treated as the
+    # query and segmented from the others with the same bayu; its TRUE mask is known, so the ratio
+    # (best size / bayu size) is measured; the geometric mean over the supports (clipped to [0.5, 2]) rescales bayu's
+    # size on the real query. At 1-shot there is no labelled image to leave out: bayu_loo = bayu.
+    if any(a_ in cfg.variants for a_ in ('bayu_loo', 'bayu_loo_fill', 'bayu_loosp', 'bayu_loosp_fill')):
+        n_sh = ms.shape[0]
+        scale = 1.0
+        if n_sh > 1:
+            hw_ = Zq.shape[0]
+            Zall = torch.cat([Zq, Zs])
+            ratios = []
+            for j in range(n_sh):
+                keep = [i for i in range(n_sh) if i != j]
+                r_ = loo_ratio(Zall[(1 + j) * hw_:(2 + j) * hw_], torch.cat([Zall[(1 + i) * hw_:(2 + i) * hw_] for i in keep]),
+                               down_mask(ms[keep], size).reshape(-1), down_mask(ms[j:j + 1], size).reshape(-1), cfg, ep_seed)
+                if r_ is not None:
+                    ratios.append(r_)
+            if ratios:
+                scale = float(np.clip(np.exp(np.mean(np.log(ratios))), 0.5, 2.0))
+        DIAG['loo_scale'] = scale
+        out['bayu_loo'] = run_bay(Zs_g, union=True, fscale=scale)
+        if 'bayu_loo_fill' in cfg.variants:
+            out['bayu_loo_fill'] = fill_holes(out['bayu_loo'], cfg.fill_frac)
+        if 'bayu_loosp' in cfg.variants or 'bayu_loosp_fill' in cfg.variants:
+            out['bayu_loosp'] = run_bay(Zs_g, union=True, fscale=scale, vin=SP_STATE['vin'])
+            if 'bayu_loosp_fill' in cfg.variants:
+                out['bayu_loosp_fill'] = fill_holes(out['bayu_loosp'], cfg.fill_frac)
+    # ---- bayu_aem: alignment-EM. Procrustes is refitted only on the support -> query pairs that agree with the current
+    # cut: a pair is kept if its support token's label equals its query token's side of bayu's cut. With the true
+    # query labels this kind of pair cleaning lifted DG prototype AUC from 68 to 79 (gap probe); here the query side
+    # comes from bayu's own cut. Re-score, re-cut, AEM_ITERS rounds. The pairs themselves (mutual NN) are not re-matched.
+    # Round 11 variants (AEM_ARMS) change one thing each: the number of rounds, which pairs are kept, how they are
+    # weighted, or whether pairs are re-matched inside the predicted classes; bayu_aemorc uses the TRUE query labels
+    # (diagnostic ceiling only, never a method).
+    aem_wanted = [a_ for a_ in AEM_ARMS if a_ in cfg.variants or a_ + '_fill' in cfg.variants]
+    if aem_wanted:
+        ysb_ = ys >= 0.5
+        yq_true = (down_mask(GT_Q['mq'][None].float(), size).reshape(-1) >= 0.5) if 'mq' in GT_Q else None
+        m0, _, v10_0, f_0 = run_bay(Zs_g, union=True, ret=True)
+        for arm in aem_wanted:
+            iters, mode = AEM_ARMS[arm]
+            m_, v10_, f_ = m0, v10_0, f_0
+            ia_, ib_ = Gp['ia'], Gp['ib']
+            Zs_e = Zs_g
+            kept, pur = float('nan'), float('nan')
+            for _ in range(iters):
+                k_ = max(1, min(Zq.shape[0] - 1, int(round(f_ * Zq.shape[0]))))
+                order_ = torch.argsort(v10_, descending=True)
+                rank_ = torch.empty_like(order_)
+                rank_[order_] = torch.arange(order_.numel(), device=order_.device)
+                yq_hat = rank_ < k_
+                X_, Y_, w_ = None, None, None
+                if mode == 'rematch':
+                    Xs_, Ys_, same_ = [], [], []
+                    for sm_, qm_ in ((ysb_, yq_hat), (~ysb_, ~yq_hat)):
+                        if sm_.sum() < 2 or qm_.sum() < 2:
+                            continue
+                        si, qi = torch.nonzero(sm_).reshape(-1), torch.nonzero(qm_).reshape(-1)
+                        a2, b2 = mutual_nn_pairs(Zs[si], Zq[qi])
+                        Xs_.append(Gp['xs'][si[a2]])
+                        Ys_.append(Gp['xq'][qi[b2]])
+                        if yq_true is not None:
+                            same_.append(ysb_[si[a2]] == yq_true[qi[b2]])
+                    if Xs_:
+                        X_, Y_ = torch.cat(Xs_), torch.cat(Ys_)
+                        kept = float(X_.shape[0] / max(ia_.numel(), 1))
+                        if same_:
+                            pur = float(torch.cat(same_).float().mean())
+                else:
+                    if mode == 'oracle':
+                        if yq_true is None:
+                            break
+                        ok = ysb_[ia_] == yq_true[ib_]
+                    else:
+                        ok = ysb_[ia_] == yq_hat[ib_]
+                    if mode == 'conf':                    # keep only query ends far from the cut (outer halves)
+                        r_ = rank_[ib_]
+                        far = torch.where(yq_hat[ib_], r_ < k_ // 2, r_ >= k_ + (Zq.shape[0] - k_) // 2)
+                        ok = ok & far
+                    if mode == 'bal':                     # as many background pairs as foreground pairs
+                        fgp = torch.nonzero(ok & ysb_[ia_]).reshape(-1)
+                        bgp = torch.nonzero(ok & ~ysb_[ia_]).reshape(-1)
+                        n_ = min(fgp.numel(), bgp.numel())
+                        if n_ >= 2:
+                            conf = lambda idx: (rank_[ib_[idx]].float() - k_).abs()
+                            fgp = fgp[torch.argsort(conf(fgp), descending=True)[:n_]]
+                            bgp = bgp[torch.argsort(conf(bgp), descending=True)[:n_]]
+                            ok = torch.zeros_like(ok)
+                            ok[torch.cat([fgp, bgp])] = True
+                    if mode in ('marg', 'margw'):         # margin of the query end from the cut: 0 at the cut, 1 at the extreme
+                        r_ = rank_[ib_].float()
+                        mg = torch.where(yq_hat[ib_], (k_ - r_) / max(k_, 1), (r_ - k_) / max(Zq.shape[0] - k_, 1))
+                        if mode == 'margw':               # agreeing pairs, weighted by margin^4 (pair dump: Pascal 89.55)
+                            w_ = torch.where(ok, mg.clamp(min=0) ** 4 + 1e-6, torch.zeros_like(mg))
+                            X_, Y_ = Gp['xs'][ia_], Gp['xq'][ib_]
+                            kept = float((w_ > 1e-3).float().mean())
+                            if yq_true is not None:
+                                pur = float((w_ * (ysb_[ia_] == yq_true[ib_]).float()).sum() / w_.sum().clamp(min=1e-8))
+                        else:                             # margin > 0.5, at least 50 agreeing pairs per class (Pascal 89.58)
+                            keep_ = ok & (mg > 0.5)
+                            for cls_ in (True, False):
+                                c_ = ok & (ysb_[ia_] == cls_)
+                                if int((keep_ & c_).sum()) < 50 and int(c_.sum()) > 0:
+                                    idx_ = torch.nonzero(c_).reshape(-1)
+                                    keep_[idx_[torch.argsort(mg[idx_], descending=True)[:50]]] = True
+                            ok = keep_
+                    if mode == 'margw':
+                        pass
+                    elif mode == 'soft':                  # every pair, weighted by how surely the cut agrees with it
+                        sd = v10_.std().clamp(min=1e-6)
+                        thr = v10_[order_[k_ - 1]]
+                        pq = torch.sigmoid((v10_[ib_] - thr) / sd)
+                        w_ = torch.where(ysb_[ia_], pq, 1 - pq)
+                        X_, Y_ = Gp['xs'][ia_], Gp['xq'][ib_]
+                        kept = float(w_.mean())
+                        if yq_true is not None:
+                            pur = float((w_ * (ysb_[ia_] == yq_true[ib_]).float()).sum() / w_.sum().clamp(min=1e-8))
+                    else:
+                        kept = float(ok.float().mean()) if ok.numel() else float('nan')
+                        if int(ok.sum()) >= 3:
+                            X_, Y_ = Gp['xs'][ia_[ok]], Gp['xq'][ib_[ok]]
+                        if yq_true is not None and int(ok.sum()) > 0:
+                            pur = float((ysb_[ia_[ok]] == yq_true[ib_[ok]]).float().mean())
+                if X_ is None or X_.shape[0] < 3:
+                    break
+                if w_ is not None:
+                    sw = w_.clamp(min=0).sqrt()[:, None]
+                    R_ = procrustes(X_ * sw, Y_ * sw)
+                else:
+                    R_ = procrustes(X_, Y_)
+                Zs_e = _apply(Zs, Gp['xs'], Gp['V'], R_)
+                m_, _, v10_, f_ = run_bay(Zs_e, union=True, ret=True)
+            DIAG[f'{arm}_kept'] = kept
+            DIAG[f'{arm}_pur'] = pur
+            DIAG[f'{arm}_f'] = f_
+            if yq_true is not None:
+                pf_, pb_ = protos_flat(Zs_e, ys)
+                DIAG[f'{arm}_pauc'] = tok_auc((Zq @ (pf_ - pb_)).float(), yq_true)
+                DIAG[f'{arm}_vauc'] = tok_auc(v10_, yq_true)
+            if arm == 'bayu_aem':
+                DIAG['aem_kept'] = kept
+            out[arm] = m_
+            if arm + '_fill' in cfg.variants:
+                out[arm + '_fill'] = fill_holes(m_, cfg.fill_frac)
+        if yq_true is not None:
+            ia_, ib_ = Gp['ia'], Gp['ib']
+            DIAG['pairs_pur0'] = float((ysb_[ia_] == yq_true[ib_]).float().mean()) if ia_.numel() else float('nan')
+            pf_, pb_ = protos_flat(Zs_g, ys)
+            DIAG['pauc0'] = tok_auc((Zq @ (pf_ - pb_)).float(), yq_true)
+            DIAG['vauc0'] = tok_auc(v10_0, yq_true)
+    # ---- bayu_mode / bayu_modes (round 14): bayu's size chosen between the modes of its judge weight. Offline (DG / ISIC
+    # 1-shot, seed 0): the two judges favour different modes in > 50% of episodes; on ISIC the normalised cut (query
+    # graph only) is right and the support kNN is wrong. mode: follow the normalised cut; modes: follow it only if its
+    # mode also has the sharper boundary. The same with alignment-EM: bayu_aemmode.
+    for name_, rule_ in (('bayu_mode', 'ncut'), ('bayu_modes', 'ncut+')):
+        if name_ in cfg.variants or name_ + '_fill' in cfg.variants:
+            out[name_] = run_bay(Zs_g, union=True, mode_rule=rule_)
+            if name_ + '_fill' in cfg.variants:
+                out[name_ + '_fill'] = fill_holes(out[name_], cfg.fill_frac)
+    if 'bayu_aemmode' in cfg.variants or 'bayu_aemmode_fill' in cfg.variants:
+        ysb_ = ys >= 0.5
+        _, _, v10_, f_ = run_bay(Zs_g, union=True, ret=True)
+        Zs_h = Zs_g
+        for _ in range(AEM_ITERS):
+            yq_hat = cut_labels(v10_, f_)
+            ok = ysb_[Gp['ia']] == yq_hat[Gp['ib']]
+            if int(ok.sum()) < 3:
+                break
+            Zs_h = _apply(Zs, Gp['xs'], Gp['V'], procrustes(Gp['xs'][Gp['ia'][ok]], Gp['xq'][Gp['ib'][ok]]))
+            _, _, v10_, f_ = run_bay(Zs_h, union=True, ret=True)
+        out['bayu_aemmode'] = run_bay(Zs_h, union=True, mode_rule='ncut+')
+        if 'bayu_aemmode_fill' in cfg.variants:
+            out['bayu_aemmode_fill'] = fill_holes(out['bayu_aemmode'], cfg.fill_frac)
+    # ---- bayu_aemlin (round 15): alignment-EM exactly as bayu_aem (2 rounds, pairs that agree with bayu's cut), but each
+    # refit is a ridge linear map pulled toward the identity (ridge_map) instead of an orthogonal rotation. Offline (pair
+    # dump, 1-shot, IoU at the true size before smoothing): rotation 65.4 -> linear 66.0 mean, Pascal 53.9 -> 55.3; with
+    # perfect pairs 68.3 -> 69.0. bayu_aemx0 = the same loop with procrustes: must equal bayu_aem (consistency check).
+    # bayu_aems / bayu_aemlins (round 16): the same loop, but with n > 1 supports each support image gets its OWN map,
+    # fitted on its own kept pairs (the pairs and the cut are those of bayu_aem; only the refit is split by image). A
+    # support with fewer than PS_MIN kept pairs uses the pooled map. With one support they equal bayu_aem / bayu_aemlin.
+    n_img = ms.shape[0]
+    img_of = torch.arange(Zs.shape[0], device=Zs.device) // (Zs.shape[0] // n_img)
+    # round 22: the method (bayu_aemlins) with redesigned judges, each also alone: lcut = normalised cut of the whole
+    # query graph replaced by the conductance of a sweep cut seeded from the score (personalised PageRank, alpha 0.15);
+    # kprior = support-kNN votes corrected for the support's class proportions. Nothing tuned.
+    for arm_, lin_, per_, jo_ in (('bayu_aemx0', False, False, {}), ('bayu_aemlin', True, False, {}),
+                                  ('bayu_aems', False, True, {}), ('bayu_aemlins', True, True, {}),
+                                  ('bayu_lcut', True, True, {'lcut': True}), ('bayu_kprior', True, True, {'kprior': True}),
+                                  ('bayu_lk', True, True, {'lcut': True, 'kprior': True})):
+        if not (arm_ in cfg.variants or arm_ + '_fill' in cfg.variants):
+            continue
+        ysb_ = ys >= 0.5
+        DUMP_NOW[0] = arm_ == 'bayu_aemlins'
+        LAST_BAY.clear()
+        m_, _, v10_, f_ = run_bay(Zs_g, union=True, ret=True, **jo_)
+        Zs_last = Zs_g
+        fit_ = ridge_map if lin_ else procrustes
+        for _ in range(AEM_ITERS):
+            yq_hat = cut_labels(v10_, f_)
+            ok = ysb_[Gp['ia']] == yq_hat[Gp['ib']]
+            if int(ok.sum()) < 3:
+                break
+            X_, Y_ = Gp['xs'][Gp['ia'][ok]], Gp['xq'][Gp['ib'][ok]]
+            M_ = fit_(X_, Y_)
+            if per_ and n_img > 1:
+                own = img_of[Gp['ia'][ok]]
+                Ms = M_[None].expand(n_img, -1, -1).clone()
+                for i_ in range(n_img):
+                    sel = own == i_
+                    if int(sel.sum()) >= PS_MIN:
+                        Ms[i_] = fit_(X_[sel], Y_[sel])
+                M_ = Ms[img_of]
+            Zs_last = _apply(Zs, Gp['xs'], Gp['V'], M_)
+            m_, _, v10_, f_ = run_bay(Zs_last, union=True, ret=True, **jo_)
+        DUMP_NOW[0] = False
+        if arm_ == 'bayu_aemlins' and isinstance(FEAT_DUMP, list):
+            FEAT_DUMP.append(feat_record(Zq, Zs_last, ys, v10_, m_, size, ms.shape[0]))
+        out[arm_] = m_
+        if arm_ == 'bayu_aemlins' and isinstance(SIZE_DUMP, list) and LAST_BAY:
+            rec_ = dict(LAST_BAY)
+            if 'mq' in GT_Q:                              # the TRUE query mask, stored only to MEASURE offline
+                mq_ = GT_Q['mq'][None].float()
+                rec_['gt_tok'] = down_mask(mq_, size).reshape(-1).cpu().numpy().astype(np.float16)
+                rec_['gt100'] = (F.interpolate(mq_[None], (100, 100), mode='area')[0, 0] >= 0.5).cpu().numpy()
+            rec_['pred100'] = (F.interpolate(m_[None, None].float(), (100, 100), mode='area')[0, 0] >= 0.5).cpu().numpy()
+            SIZE_DUMP.append(rec_)
+        if arm_ + '_fill' in cfg.variants:
+            out[arm_ + '_fill'] = fill_holes(m_, cfg.fill_frac)
+    # ---- bayu_pd: bayu's own mask, plus a PAIR DUMP for offline design of the pair rule of alignment-EM. Needs the
+    # query mask from the driver (GT_Q), which is stored to MEASURE pair purity and AUC offline, never used to predict.
+    if 'bayu_pd' in cfg.variants or 'bayu_pd_fill' in cfg.variants:
+        m0, _, v10_0, f0 = run_bay(Zs_g, union=True, ret=True)
+        out['bayu_pd'] = m0
+        if 'bayu_pd_fill' in cfg.variants:
+            out['bayu_pd_fill'] = fill_holes(m0, cfg.fill_frac)
+        if 'mq' in GT_Q:
+            PAIR_DUMP.append(pair_record(z, Zq, Zs, ys, Gp, v10_0, f0, GT_Q['mq'], size, ms.shape[0]))
+    # ---- bayu_rr3 / bayu_rrb: re-rank bayu's own candidates with cross-readout agreement. Six readouts of the same
+    # aligned support (direction, global prototype, regional prototypes, pixel max, their hybrid, CSLS) each give a
+    # family of masks at bayu's 40 sizes; a candidate's agreement = mean over readouts of its best IoU with that family.
+    # rr3: the most-agreed of bayu's top 3 candidates. rrb: Borda (bayu rank + agreement rank) over bayu's top 10.
+    # Measured offline (DG / ISIC 1-shot, seed 0, 100 episodes): +2.4 mean; settings fixed before this arm was written.
+    if any(a_ in cfg.variants for a_ in ('bayu_rr3', 'bayu_rr3_fill', 'bayu_rrb', 'bayu_rrb_fill')):
+        _, v10_, w_, Gf_ = run_bay(Zs_g, union=True, ret='cands')
+        ag = readout_agreement(Zq, Zs_g, ys, v10_, Gf_, size, cfg, ep_seed)
+        thr_ = torch.quantile(v10_, torch.tensor([1 - f for f in LEVELS], device=v10_.device, dtype=v10_.dtype))
+        o_ = np.argsort(-w_, kind='stable')
+        t3 = o_[:3]
+        c3 = int(t3[np.argmax(ag[t3])])
+        t10 = o_[:10]
+        rank = lambda a: np.argsort(np.argsort(-a, kind='stable'), kind='stable')
+        cb = int(t10[np.argmax(-(rank(w_[t10]) + rank(ag[t10])))])
+        DIAG['rr3_pos'] = int(np.where(o_ == c3)[0][0])
+        DIAG['rrb_pos'] = int(np.where(o_ == cb)[0][0])
+        for name, c_ in (('bayu_rr3', c3), ('bayu_rrb', cb)):
+            if name in cfg.variants or name + '_fill' in cfg.variants:
+                out[name] = Gf_ > thr_[c_]
+            if name + '_fill' in cfg.variants:
+                out[name + '_fill'] = fill_holes(out[name], cfg.fill_frac)
+    for name, spec in (('bayu_segsize', {'k': cfg.seg_k, 'size_only': True}), ('bayu_seg128', {'k': 128}),
+                       ('bayu_segvote', {'k': cfg.seg_k, 'src': 'aq'})):
+        if name in cfg.variants or name + '_fill' in cfg.variants:
+            out[name] = run_bay(Zs_g, union=True, seg=spec)
+        if name + '_fill' in cfg.variants:
+            out[name + '_fill'] = fill_holes(out[name], cfg.fill_frac)
     if 'glob_fill' in cfg.variants:
         out['glob_fill'] = fill_holes(out['glob'], cfg.fill_frac)
     if 'wpro' in cfg.variants:
@@ -2222,7 +3208,86 @@ def predict(net, x, ms, H, W, cfg, ep_seed):
         else:
             Zs2 = Zs_g
         out[name], _ = run(Zs2, fx)
+    out.update(raw_predict(net, x, ms, H, W, cfg, z))
+    if isinstance(BLOCK_DUMP, list) and 'bayu_aemlins' in out:
+        BLOCK_DUMP.append(block_record(net, x, ms, cfg, ep_seed, size, ys, U, mu, out['bayu_aemlins'], Zq, Zs_g))
     return out
+
+
+@torch.no_grad()
+def feat_record(Zq, Zs, ys, v10, m, size, n_shot, pool=2):
+    """round 24: the method's final aligned support tokens and the query tokens, pooled 2x2 on the token grid
+    (56x56 -> 28x28 for DINOv2), unit-normalised, then reduced to FEAT_PCA dimensions by a PCA fitted on the joint
+    pooled support + query tokens of this episode; plus support labels, the method's smoothed score and mask fraction,
+    and the TRUE query mask (only to measure offline). For offline design of relational (PRH) scores."""
+    h, w = size
+    def pool_tok(T, nimg):
+        g = T.reshape(nimg, h, w, -1).permute(0, 3, 1, 2)
+        return F.normalize(F.avg_pool2d(g.float(), pool).permute(0, 2, 3, 1).reshape(-1, T.shape[1]), dim=1)
+    q, sp = pool_tok(Zq, 1), pool_tok(Zs, n_shot)
+    X = torch.cat([sp, q])
+    mu = X.mean(0, keepdim=True)
+    U_, S_, Vt = torch.linalg.svd((X - mu).double(), full_matrices=False)
+    r = min(FEAT_PCA, Vt.shape[0])
+    P = ((X - mu).double() @ Vt[:r].t()).float()
+    ev = (S_ ** 2 / (S_ ** 2).sum())[:r].sum()
+    gp = lambda v, nimg: F.avg_pool2d(v.reshape(nimg, 1, h, w).float(), pool).reshape(-1)
+    rec = dict(sq=P[:sp.shape[0]].cpu().numpy().astype(np.float16), qq=P[sp.shape[0]:].cpu().numpy().astype(np.float16),
+               ys=gp(ys.float(), n_shot).cpu().numpy().astype(np.float16), v10=gp(v10, 1).cpu().numpy().astype(np.float16),
+               frac=float(m.float().mean()), grid=(h // pool, w // pool), n_shot=int(n_shot), pca_var=float(ev))
+    if 'mq' in GT_Q:
+        rec['gt'] = gp(down_mask(GT_Q['mq'][None].float(), size).reshape(-1), 1).cpu().numpy().astype(np.float16)
+    return rec
+
+
+@torch.no_grad()
+def block_record(net, x, ms, cfg, ep_seed, size, ys, U, mu, m_method, Zq_h, Zs_h):
+    """round 23: the method's front end run on EACH single block (and on the hypercolumn, 'hyper'): Procrustes, seeds,
+    dir+pix score, smoothed on the same query graph. Stored per block: the smoothed score (to measure offline with the
+    query mask) and label-free reliability signals: mutual-NN rate, Procrustes fit, kNN decisiveness, cycle (the
+    block's query cut at the method's size -> query prototypes -> segment the support, IoU with the support mask),
+    score bimodality (Otsu between-class / total variance) and correlation with the hypercolumn score."""
+    S = net_input_size(net)
+    xb = F.interpolate(x, (int(S * cfg.scale),) * 2, mode='bilinear', align_corners=False)
+    net.all_layers = True
+    fa = net(xb)['all']
+    net.all_layers = False
+    n = U.shape[0]
+    k = max(1, min(n - 1, int(round(float(F.interpolate(m_method[None, None].float(), size, mode='area').mean()) * n))))
+    ysb = ys >= 0.5
+    h16 = lambda q: q.detach().float().cpu().numpy().astype(np.float16)
+    sm_ = lambda s_: U @ ((U.t() @ s_) / (1 + cfg.alpha * (1 - mu)))
+    rec = {'blocks': {}, 'n_shot': int(ms.shape[0]), 'size': tuple(int(q) for q in size), 'k_method': k}
+    feats = [('hyper', Zq_h, None, Zs_h)] + [(b + 1, None, f, None) for b, f in enumerate(fa)]
+    v_hyper = None
+    for name, Zq_b, fb, Zs2_b in feats:
+        if fb is not None:
+            zb = F.normalize(F.interpolate(fb.float(), size, mode='bilinear', align_corners=True), dim=1)
+            Zq_b, Zs_b = tok(zb[:1]), tok(zb[1:])
+            Zs2_b, G_b = proc_glob(Zs_b, Zq_b, cfg, ep_seed)
+            mnn, fit = float(G_b['mnn_rate']), float(G_b['fit'])
+        else:
+            mnn, fit = float('nan'), float('nan')
+        plain = Zq_b @ Zs2_b.t()
+        d_b, _ = m_direction(Zq_b, Zs2_b, ys, plain, cfg)
+        v_b = fused_scores(Zq_b, Zs2_b, ys, d_b, plain, cfg, ep_seed)['dir+pix'].reshape(-1).float()
+        v10_b = sm_(v_b)
+        if name == 'hyper':
+            v_hyper = v10_b
+        a_b = knn_from_sim(plain, ys, cfg.xknn_k)[0]
+        top = torch.zeros(n, dtype=torch.bool, device=v10_b.device)
+        top[torch.argsort(v10_b, descending=True)[:k]] = True
+        cyc = float(cycle_scores(Zq_b, Zs2_b, ys, top[None].float(), int(ms.shape[0]))[0])
+        vs = torch.sort(v10_b).values
+        tv = float(((v10_b - v10_b.mean()) ** 2).mean().clamp(min=EPS))
+        bv = max(float((i / n) * (1 - i / n) * (vs[i:].mean() - vs[:i].mean()) ** 2) for i in range(n // 50, n - n // 50, max(1, n // 100)))
+        corr = float(torch.corrcoef(torch.stack([v10_b, v_hyper]))[0, 1]) if v_hyper is not None else 1.0
+        rec['blocks'][name] = dict(v10=h16(v10_b), mnn=mnn, fit=fit,
+                                   dec=float(((a_b <= 0.1) | (a_b >= 0.9)).float().mean()), cyc=cyc,
+                                   bimod=bv / tv, corr_hyper=corr)
+    if 'mq' in GT_Q:                                      # TRUE query mask, only to MEASURE offline
+        rec['gt_tok'] = h16(down_mask(GT_Q['mq'][None].float(), size).reshape(-1))
+    return rec
 
 
 def run_name(cfg, dom, shot, seed):
@@ -2379,6 +3444,12 @@ def main():
     ap.add_argument('--layers', default='three', choices=['three', 'all'], help='three = locked; all = ablation')
     ap.add_argument('--dinov2_path', default='facebook/dinov2-base')
     ap.add_argument('--dinov3_path', default='facebook/dinov3-vitb16-pretrain-lvd1689m')
+    ap.add_argument('--qo_k', type=int, default=4,
+                    help='bayu_qo: query-only candidates from the leading non-trivial eigenvectors of the query graph')
+    ap.add_argument('--seg_k', type=int, default=64,
+                    help='bayu_seg: query segments (spherical k-means on the query tokens), fixed a priori')
+    ap.add_argument('--seg_mix', type=float, default=0.5,
+                    help='bayu_seg: weight of the segment-mean score against the token score (z-scored), fixed a priori')
     ap.add_argument('--fill_frac', type=float, default=0.05,
                     help='glob_fill / bayu_fill: largest hole filled, as a share of the image (chosen on Pascal)')
     ap.add_argument('--timm_name', default='vit_base_patch16_dinov3.lvd1689m',
@@ -2490,6 +3561,8 @@ def ep_iou(pred, gt, valid):
     p, g = pred.bool() & valid.bool(), gt.bool() & valid.bool()
     u = (p | g).sum().item()
     return (p & g).sum().item() / u if u else float('nan')
+
+
 
 
 if __name__ == '__main__':
