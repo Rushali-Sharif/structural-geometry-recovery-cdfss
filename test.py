@@ -14,6 +14,7 @@ import os
 import sys
 import time
 
+import numpy as np
 import torch
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -58,13 +59,23 @@ def test(net, dataset, nshot, cfg, seed, max_episodes, log_every):
     meters = {v: AverageMeter(dataset) for v in cfg.variants}
     idxs = M.episode_indices(dataset.benchmark, len(dataset), max_episodes)
     dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    if dev.type == 'cuda':
+        torch.cuda.reset_peak_memory_stats()
+    recs, secs = [], []
     t0 = time.time()
     for i, idx in enumerate(idxs):
         batch = dataset[idx]                              # = PATNet's DataLoader with shuffle off, one episode
         q, s = batch['query_img'].to(dev), batch['support_imgs'].to(dev)
         ms = batch['support_masks'].to(dev)
         H, W = batch['query_mask'].shape
+        if dev.type == 'cuda':
+            torch.cuda.synchronize()
+        tp = time.time()
         preds = M.predict(net, torch.cat([q[None], s]), ms, H, W, cfg, seed * 100003 + i)
+        if dev.type == 'cuda':
+            torch.cuda.synchronize()
+        secs.append(time.time() - tp)
+        rec = {'ep': i, 'class_id': int(batch['class_id']), 'sec': secs[-1]}
         eb = {'query_mask': batch['query_mask'][None].to(dev)}
         if 'query_ignore_idx' in batch:
             eb['query_ignore_idx'] = batch['query_ignore_idx'][None].to(dev)
@@ -72,6 +83,8 @@ def test(net, dataset, nshot, cfg, seed, max_episodes, log_every):
         for v in cfg.variants:
             inter, union = Evaluator.classify_prediction(preds[v][None].float(), eb)
             meters[v].update(inter, union, cid, loss=None)
+            rec[f'{v}/I'], rec[f'{v}/U'] = inter[1].item(), union[1].item()   # foreground; for paired comparisons
+        recs.append(rec)
         if (i + 1) % log_every == 0 or i + 1 == len(idxs):
             m, f = meters[cfg.variants[0]].compute_iou()
             print(f'  {dataset.benchmark} {nshot}-shot seed {seed} [{i + 1}/{len(idxs)}] '
@@ -83,7 +96,13 @@ def test(net, dataset, nshot, cfg, seed, max_episodes, log_every):
         for mt in meters.values():
             seen = (mt.union_buf[1] > 0).nonzero().flatten()
             mt.class_ids_interest = seen[torch.isin(seen, torch.as_tensor(list(dataset.class_ids), device=seen.device))]
-    return {v: [x.item() for x in meters[v].compute_iou()] for v in cfg.variants}
+    res = {v: [x.item() for x in meters[v].compute_iou()] for v in cfg.variants}
+    cost = {'sec_median': float(np.median(secs)), 'sec_mean': float(np.mean(secs)), 'episodes': len(secs),
+            'peak_gpu_gib': torch.cuda.max_memory_allocated() / 2**30 if dev.type == 'cuda' else None,
+            'device': torch.cuda.get_device_name(0) if dev.type == 'cuda' else 'cpu'}
+    print(f'  [cost] {dataset.benchmark} {nshot}-shot seed {seed}: predict() median {cost["sec_median"]:.2f} s/episode, '
+          f'peak GPU memory {cost["peak_gpu_gib"] or float("nan"):.2f} GiB ({cost["device"]})', flush=True)
+    return res, cost, recs
 
 
 def main():
@@ -100,9 +119,13 @@ def main():
     ap.add_argument('--backbone', default='dinov2', choices=['dinov2', 'resnet50', 'dinov3_timm', 'dinov3'])
     ap.add_argument('--logpath', type=str, default='./logs')
     ap.add_argument('--log_every', type=int, default=100)
+    ap.add_argument('--match_taps', nargs=3, type=int, default=None,
+                    help='blocks for support-query matching (DINOv3 final: 12 12 12); the query graph keeps the default hypercolumn')
     a, method_args = ap.parse_known_args()
 
     cfg = method_cfg(method_args + ['--backbone', a.backbone, '--variants'] + a.variants)
+    M.MATCH_TAPS = a.match_taps                           # set after the method's parser, which does not know it
+    print(f'[features] backbone {a.backbone}, scale {cfg.scale}; matching blocks: {a.match_taps or "default hypercolumn"}', flush=True)
     benches = BENCHMARKS if 'all' in a.benchmark else a.benchmark
     os.makedirs(a.logpath, exist_ok=True)
     Evaluator.initialize()
@@ -121,8 +144,10 @@ def main():
                     print(f'[skip] {key} (done; delete {path} to recompute)')
                     continue
                 ds = build_test_dataset(bench, a.datapath, nshot, a.episodes)
-                res = test(net, ds, nshot, cfg, seed, a.max_episodes, a.log_every)
+                res, cost, recs = test(net, ds, nshot, cfg, seed, a.max_episodes, a.log_every)
                 json.dump(res, open(path, 'w'), indent=1)
+                json.dump(cost, open(path[:-5] + '_cost.json', 'w'), indent=1)
+                np.savez_compressed(path[:-5] + '_episodes.npz', recs=np.array(recs, dtype=object))
                 results[key] = res
                 print(f'[done] {key}: ' + '  '.join(f'{v} mIoU {r[0]:.2f} / FB {r[1]:.2f}' for v, r in res.items()))
     print('\n' + '#' * 100 + f'\nmIoU (PATNet protocol) | backbone {a.backbone}')
