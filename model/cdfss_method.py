@@ -2454,6 +2454,8 @@ def readout_agreement(Zq, Zs2, ys, v10, Gf, size, cfg, seed, R=112):
 
 
 DIAG = {}   # per-episode diagnostics of the last predict() call (read and cleared by the screen driver)
+POST_ON = [False]   # SAM3 step (model/sam3_lead.py): when on, predict() keeps the size posterior of bayu_aemlins
+POST = {}           # that posterior for the last episode: guided score Gf, smoothed score v10, level shares fr, weights w
 RAW_VARIANTS = ['raw_last', 'raw_hyper', 'raw_nn']   # baselines: the frozen backbone with NO method on top
 FIXES = {'fix1': {'align'}, 'fix2': {'judge'}, 'fix3': {'pershot'}, 'fix4': {'ncutraw'}, 'fix5': {'levels'},
          'fixall': {'align', 'judge', 'pershot', 'ncutraw', 'levels'}}
@@ -2678,6 +2680,8 @@ def predict(net, x, ms, H, W, cfg, ep_seed):
         if mode_rule is not None:                       # bayu_mode / bayu_modes: choose between weight modes
             t = mode_cut(v10, Gf, fr.cpu().numpy(), torch.exp(-rn / 2).cpu().numpy(), (g * torch.exp(-rx / 2)).cpu().numpy(),
                          mode_rule, H, W)
+        if ret == 'pool':                                  # SAM3 step: the size posterior this decision used
+            return dict(m=Gf > t, v10=v10, fr=fr, w=w, f=float(f), g=float(g), Gf=Gf)
         if ret == 'cands':
             return Gf > t, v10, w, Gf
         if ret:
@@ -3143,6 +3147,11 @@ def predict(net, x, ms, H, W, cfg, ep_seed):
             Zs_last = _apply(Zs, Gp['xs'], Gp['V'], M_)
             m_, _, v10_, f_ = run_bay(Zs_last, union=True, ret=True, **jo_)
         DUMP_NOW[0] = False
+        if arm_ == 'bayu_aemlins' and POST_ON[0]:          # SAM3 step: the final run's posterior, same alignment
+            pool_ = run_bay(Zs_last, union=True, ret='pool', **jo_)
+            POST.clear()
+            POST.update(Gf=pool_['Gf'].float(), v10=pool_['v10'].float().reshape(-1), fr=pool_['fr'].float(),
+                        w=np.asarray(pool_['w'], np.float64), same=int(bool((pool_['m'] == m_).all())))
         if arm_ == 'bayu_aemlins' and isinstance(FEAT_DUMP, list):
             FEAT_DUMP.append(feat_record(Zq, Zs_last, ys, v10_, m_, size, ms.shape[0]))
         out[arm_] = m_
