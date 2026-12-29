@@ -1,15 +1,15 @@
-r""" Training-free cross-domain few-shot segmentation: testing code (PATNet protocol)
+r""" SGR and V7: testing code (PATNet protocol)
 
-Episodes come from PATNet's own loaders (data/*.py) and IoU from PATNet's own Evaluator / AverageMeter
-(common/), so the benchmark is exactly PATNet's. The method (model/cdfss_method.py) is frozen and training-free:
-no checkpoint is loaded and no parameter is learned; every quantity is estimated per episode.
+Episodes come from PATNet's own loaders (data/*.py) and IoU from PATNet's own Evaluator / AverageMeter (common/), so
+the benchmark is exactly PATNet's. The method (model/) is frozen and training-free: no checkpoint is trained and no
+parameter is learned; every quantity is estimated per episode. The query mask is read only by the meters.
+
+Arms:  bayu_aemlins_fill  SGR alone (model/sgr.py)
+       bayu_s3v7_fill     V7 = SGR + SAM3, SGR's posterior chooses among SAM3's instances (model/v7.py; needs --sam3)
 
 Usage (run from the repository root, PATNet reads data/splits relative to it):
-    python test.py --datapath ../CDFSL --benchmark deepglobe --nshot 1
-    python test.py --datapath ../CDFSL --benchmark all --nshot 1 5 --variants glob bayu bayu_fill
-With SAM3 (model/sam3_lead.py; arms in sam3_lead.ARMS, scored next to the method's own):
-    python test.py --datapath ../CDFSL --backbone dinov3_timm --scale 1.28 --match_taps 12 12 12 --sam3 \
-        --variants bayu_aemlins_fill bayu_s3ext_fill bayu_s3v7_fill sam3_only sam3_u03 bayu_s3tlead_fill bayu_s3n1_fill
+    python test.py --datapath ../CDFSL --backbone dinov3_timm --scale 1.28 --match_taps 12 12 12 \
+        --benchmark all --nshot 1 5 --seeds 0 --episodes 600 --sam3
 """
 import argparse
 import json
@@ -24,28 +24,24 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 os.chdir(ROOT)
 sys.path.insert(0, ROOT)
 
-from common.logger import Logger, AverageMeter          # noqa: E402  (PATNet)
+from common.logger import AverageMeter                   # noqa: E402  (PATNet)
 from common.evaluation import Evaluator                  # noqa: E402  (PATNet)
 from common import utils                                 # noqa: E402  (PATNet)
 from data.dataset import FSSDataset                      # noqa: E402  (PATNet)
-import model.cdfss_method as M                           # noqa: E402  (the method)
-import model.sam3_lead as S                              # noqa: E402  (SAM3 leads, SGR filters)
+import model                                             # noqa: E402  (SGR)
+from model import v7                                     # noqa: E402  (SGR + SAM3)
 
 BENCHMARKS = ['fss', 'deepglobe', 'isic', 'lung']
 
 
-def method_cfg(argv):
-    """the method's own defaults and options (model/cdfss_method.py's argument parser), without running its main."""
-    got = {}
-    run = M.evaluate
-    M.evaluate = lambda cfg: got.setdefault('cfg', cfg)
-    old = sys.argv
-    sys.argv = [old[0]] + argv
-    try:
-        M.main()
-    finally:
-        sys.argv, M.evaluate = old, run
-    return got['cfg']
+def episode_indices(dom, n_total, max_episodes):
+    """DeepGlobe / ISIC / Lung draw a random episode per index, so the first n is an unbiased subset. FSS is ordered by
+    class, so a cap on FSS is spread evenly over the whole 240-class list."""
+    if max_episodes <= 0 or max_episodes >= n_total:
+        return list(range(n_total))
+    if dom == 'fss':
+        return sorted(set(np.linspace(0, n_total - 1, max_episodes).round().astype(int).tolist()))
+    return list(range(max_episodes))
 
 
 def build_test_dataset(benchmark, datapath, nshot, episodes):
@@ -57,13 +53,12 @@ def build_test_dataset(benchmark, datapath, nshot, episodes):
 
 
 @torch.no_grad()
-def test(net, dataset, nshot, cfg, seed, max_episodes, log_every, arms=None, s3=None):
-    """one benchmark / shot / seed: PATNet's sampling order, every variant scored by PATNet's meters.
-    arms: the variants to score (default cfg.variants); s3: None, or {'proc', 'amp', 'text'} for the SAM3 arms."""
-    arms = list(arms or cfg.variants)
+def test(net, dataset, nshot, cfg, seed, max_episodes, log_every, arms, s3=None):
+    """one benchmark / shot / seed: PATNet's sampling order, every arm scored by PATNet's meters.
+    s3: None (SGR only), or {'proc', 'amp'} for V7."""
     utils.fix_randseed(seed)                              # PATNet test.py: fix_randseed(0) before the loop
     meters = {v: AverageMeter(dataset) for v in arms}
-    idxs = M.episode_indices(dataset.benchmark, len(dataset), max_episodes)
+    idxs = episode_indices(dataset.benchmark, len(dataset), max_episodes)
     dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     if dev.type == 'cuda':
         torch.cuda.reset_peak_memory_stats()
@@ -77,18 +72,16 @@ def test(net, dataset, nshot, cfg, seed, max_episodes, log_every, arms=None, s3=
         if dev.type == 'cuda':
             torch.cuda.synchronize()
         tp = time.time()
-        preds = M.predict(net, torch.cat([q[None], s]), ms, H, W, cfg, seed * 100003 + i)
+        sgr_mask, post = model.sgr_episode(net, torch.cat([q[None], s]), ms, H, W, cfg, seed * 100003 + i)
+        preds = {model.SGR_ARM: sgr_mask}
         if dev.type == 'cuda':
             torch.cuda.synchronize()
         secs.append(time.time() - tp)
         rec = {'ep': i, 'class_id': int(batch['class_id']), 'sec': secs[-1]}
-        if s3 is not None:                                # SAM3 leads, SGR filters (model/sam3_lead.py)
+        if s3 is not None:                                # V7: SAM3 proposes, SGR's posterior chooses
             t3 = time.time()
-            name = S.class_name(dataset.benchmark, batch, dataset) if s3['text'] else None
-            out3, info3 = S.episode(s3['proc'], q, s, ms, H, W, preds['bayu_aemlins_fill'].bool(), M.POST,
-                                    M.fill_holes, cfg.fill_frac, name, s3['amp'])
-            preds.update(out3)
-            M.POST.clear()
+            preds[model.V7_ARM], info3 = v7.v7_episode(s3['proc'], q, s, ms, H, W, sgr_mask.bool(), post,
+                                                       model.fill_holes, cfg.fill_frac, s3['amp'])
             if dev.type == 'cuda':
                 torch.cuda.synchronize()
             secs3.append(time.time() - t3)
@@ -119,85 +112,75 @@ def test(net, dataset, nshot, cfg, seed, max_episodes, log_every, arms=None, s3=
             'sam3_sec_mean': float(np.mean(secs3)) if secs3 else None,
             'peak_gpu_gib': torch.cuda.max_memory_allocated() / 2**30 if dev.type == 'cuda' else None,
             'device': torch.cuda.get_device_name(0) if dev.type == 'cuda' else 'cpu'}
-    print(f'  [cost] {dataset.benchmark} {nshot}-shot seed {seed}: predict() median {cost["sec_median"]:.2f} s/episode'
+    print(f'  [cost] {dataset.benchmark} {nshot}-shot seed {seed}: SGR median {cost["sec_median"]:.2f} s/episode'
           + (f', SAM3 step median {cost["sam3_sec_median"]:.2f} s/episode' if secs3 else '') +
           f', peak GPU memory {cost["peak_gpu_gib"] or float("nan"):.2f} GiB ({cost["device"]})', flush=True)
     return res, cost, recs
 
 
 def main():
-    ap = argparse.ArgumentParser(description='Training-free CD-FSS testing (PATNet protocol)')
+    ap = argparse.ArgumentParser(description='SGR and V7, training-free CD-FSS (PATNet protocol)')
     ap.add_argument('--datapath', type=str, default='../CDFSL',
                     help='folder holding Deepglobe/, ISIC/, FSS-1000/, LungSegmentation/ (PATNet layout)')
     ap.add_argument('--benchmark', nargs='+', default=['all'], choices=BENCHMARKS + ['all'])
     ap.add_argument('--nshot', nargs='+', type=int, default=[1, 5])
     ap.add_argument('--seeds', nargs='+', type=int, default=[0], help='PATNet uses seed 0')
     ap.add_argument('--episodes', type=int, default=1200,
-                    help='episodes per DeepGlobe / ISIC / Lung run (PATNet code default 600; FSS always uses all 2400 test queries)')
-    ap.add_argument('--max_episodes', type=int, default=0, help='0 = every episode; >0 = quick screen')
-    ap.add_argument('--variants', nargs='+', default=['glob', 'bayu', 'bayu_fill'])
-    ap.add_argument('--backbone', default='dinov2', choices=['dinov2', 'resnet50', 'dinov3_timm', 'dinov3'])
+                    help="episodes per DeepGlobe / ISIC / Lung run (PATNet's code default is 600; the paper uses 600); "
+                         "FSS-1000 always uses every test query")
+    ap.add_argument('--max_episodes', type=int, default=0, help='0 = every episode; >0 = quick check')
+    ap.add_argument('--backbone', default='dinov2', choices=['dinov2', 'resnet50', 'dinov3_timm', 'dinov3'],
+                    help='the paper: dinov3_timm with --scale 1.28 --match_taps 12 12 12')
     ap.add_argument('--logpath', type=str, default='./logs')
     ap.add_argument('--log_every', type=int, default=100)
-    ap.add_argument('--match_taps', nargs=3, type=int, default=None,
-                    help='blocks for support-query matching (DINOv3 final: 12 12 12); the query graph keeps the default hypercolumn')
-    ap.add_argument('--sam3', action='store_true', help='load SAM3 (model/sam3_lead.py) for the SAM3 arms')
+    ap.add_argument('--sam3', action='store_true', help='also run V7 (SGR + SAM3); needs SAM3 (scripts/install_sam3.sh)')
     ap.add_argument('--sam3_ckpt', default=None, help='local sam3.pt (default: download the gated facebook/sam3)')
     ap.add_argument('--sam3_amp', default='none', choices=['none', 'bf16', 'fp16'],
-                    help='SAM3 precision (every development run used none = fp32)')
+                    help='SAM3 precision (every reported run used none = fp32)')
     ap.add_argument('--sam3_noflash', action='store_true',
                     help="disable SAM3's forced flash-attention context (use if the decoder fails on your GPU)")
-    a, method_args = ap.parse_known_args()
+    model.add_method_args(ap)
+    cfg = ap.parse_args()
 
-    arms = list(dict.fromkeys(a.variants))
-    s3_arms = [v for v in arms if v in S.ARMS]
-    if s3_arms and not a.sam3:
-        raise SystemExit(f'the SAM3 arms {s3_arms} need --sam3')
-    m_variants = [v for v in arms if v not in S.ARMS]
-    if s3_arms and 'bayu_aemlins_fill' not in m_variants:      # the SAM3 arms are built on the method's own mask
-        m_variants.append('bayu_aemlins_fill')
-    cfg = method_cfg(method_args + ['--backbone', a.backbone, '--variants'] + m_variants)
-    M.POST_ON[0] = bool(s3_arms)
-    M.MATCH_TAPS = a.match_taps                           # set after the method's parser, which does not know it
-    print(f'[features] backbone {a.backbone}, scale {cfg.scale}; matching blocks: {a.match_taps or "default hypercolumn"}', flush=True)
-    benches = BENCHMARKS if 'all' in a.benchmark else a.benchmark
-    os.makedirs(a.logpath, exist_ok=True)
+    arms = [model.SGR_ARM] + ([model.V7_ARM] if cfg.sam3 else [])
+    print(f'[features] backbone {cfg.backbone}, scale {cfg.scale}; matching blocks: {cfg.match_taps or "default hypercolumn"}; '
+          f'arms {arms}', flush=True)
+    benches = BENCHMARKS if 'all' in cfg.benchmark else cfg.benchmark
+    os.makedirs(cfg.logpath, exist_ok=True)
     Evaluator.initialize()
-    FSSDataset.initialize(img_size=cfg.img_size, datapath=a.datapath)
+    FSSDataset.initialize(img_size=cfg.img_size, datapath=cfg.datapath)
     dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    net = M.build_backbone(a.backbone, cfg).to(dev).eval()
-    net.all_layers = False
+    net = model.build_backbone(cfg.backbone, cfg).to(dev).eval()
     s3 = None
-    if s3_arms:
+    if cfg.sam3:
         t_ = time.time()
-        s3 = {'proc': S.load(a.sam3_ckpt, dev, noflash=a.sam3_noflash), 'amp': a.sam3_amp,
-              'text': any(v in S.TEXT_ARMS for v in s3_arms)}
-        print(f'[sam3] loaded in {time.time() - t_:.0f}s; arms {s3_arms}; class names: {"yes" if s3["text"] else "no"}; '
-              f'every support gets its own canvas (K-shot: answers pooled)', flush=True)
+        s3 = {'proc': v7.load(cfg.sam3_ckpt, dev, noflash=cfg.sam3_noflash), 'amp': cfg.sam3_amp}
+        print(f'[sam3] loaded in {time.time() - t_:.0f}s; every support gets its own canvas (K-shot: answers pooled)',
+              flush=True)
     results = {}
-    for seed in a.seeds:
+    for seed in cfg.seeds:
         for bench in benches:
-            for nshot in a.nshot:
-                key = f'{a.backbone}_{bench}_{nshot}shot_s{seed}'
-                path = os.path.join(a.logpath, key + '.json')
+            for nshot in cfg.nshot:
+                key = f'{cfg.backbone}_{bench}_{nshot}shot_s{seed}'
+                path = os.path.join(cfg.logpath, key + '.json')
                 if os.path.exists(path):
                     results[key] = json.load(open(path))
                     print(f'[skip] {key} (done; delete {path} to recompute)')
                     continue
-                ds = build_test_dataset(bench, a.datapath, nshot, a.episodes)
-                res, cost, recs = test(net, ds, nshot, cfg, seed, a.max_episodes, a.log_every, arms, s3)
+                ds = build_test_dataset(bench, cfg.datapath, nshot, cfg.episodes)
+                res, cost, recs = test(net, ds, nshot, cfg, seed, cfg.max_episodes, cfg.log_every, arms, s3)
                 json.dump(res, open(path, 'w'), indent=1)
                 json.dump(cost, open(path[:-5] + '_cost.json', 'w'), indent=1)
                 np.savez_compressed(path[:-5] + '_episodes.npz', recs=np.array(recs, dtype=object))
                 results[key] = res
                 print(f'[done] {key}: ' + '  '.join(f'{v} mIoU {r[0]:.2f} / FB {r[1]:.2f}' for v, r in res.items()))
-    print('\n' + '#' * 100 + f'\nmIoU (PATNet protocol) | backbone {a.backbone}')
-    for seed in a.seeds:
-        for nshot in a.nshot:
+    print('\n' + '#' * 100 + f'\nmIoU (PATNet protocol) | backbone {cfg.backbone}')
+    for seed in cfg.seeds:
+        for nshot in cfg.nshot:
             hdr = ''.join(f'{b:>11s}' for b in benches)
             print(f'\nseed {seed}, {nshot}-shot{"":10s}' + hdr + f'{"mean":>9s}')
             for v in arms:
-                vals = [results[f'{a.backbone}_{b}_{nshot}shot_s{seed}'].get(v, [float('nan')])[0] for b in benches]
+                vals = [results[f'{cfg.backbone}_{b}_{nshot}shot_s{seed}'].get(v, [float('nan')])[0] for b in benches]
                 print(f'{v:28s}' + ''.join(f'{x:11.2f}' for x in vals) + f'{sum(vals) / len(vals):9.2f}')
 
 

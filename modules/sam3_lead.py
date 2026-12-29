@@ -1,5 +1,5 @@
 r"""SAM3 leads, SGR filters: the frozen concept segmenter SAM3 combined with the training-free method of
-model/cdfss_method.py (arm bayu_aemlins_fill, "SGR"). Nothing is trained and no setting is fitted on the targets; every
+modules/cdfss_method.py (arm bayu_aemlins_fill, "SGR"). Nothing is trained and no setting is fitted on the targets; every
 setting below was fixed before the runs that tested it (development rounds 40-46).
 
 Per episode and for EVERY support image k (1-shot: one, 5-shot: five), one 1008 x 1008 canvas: support k on top (60% of
